@@ -1,0 +1,312 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AGEViz — Apache AGE graph viewer</title>
+<style>
+  :root{--bg:#0f1620;--panel:#161f2b;--line:#243244;--ink:#e8eef6;--muted:#8fa3ba;--accent:#4aa3df;--prob:#4a90d9;--hyp:#e8a13a;--ok:#2a7f7f;--mut:#c9962c}
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);font:13px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,DejaVu Sans,sans-serif}
+  .app{display:flex;flex-direction:column;height:100%}
+  header{display:flex;gap:8px;align-items:center;padding:8px 12px;background:var(--panel);border-bottom:1px solid var(--line);flex-wrap:wrap}
+  header .brand{font-weight:700;letter-spacing:.4px;margin-right:8px}
+  header .brand span{color:var(--accent)}
+  input,select,textarea,button{font:inherit;color:var(--ink);background:#0d141d;border:1px solid var(--line);border-radius:6px;padding:5px 7px}
+  input:focus,textarea:focus,select:focus{outline:1px solid var(--accent);border-color:var(--accent)}
+  button{cursor:pointer;background:#1d2a3a}
+  button:hover{background:#26374b}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#08111a;font-weight:600}
+  button.primary:hover{filter:brightness(1.08)}
+  .conn{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+  .conn input{width:110px}
+  .conn input#c-port{width:62px}
+  .conn input#c-db{width:120px}
+  .conn input#c-user{width:90px}
+  .conn input#c-pw{width:110px}
+  main{display:flex;flex:1;min-height:0}
+  aside{width:340px;min-width:280px;display:flex;flex-direction:column;gap:8px;padding:10px;border-right:1px solid var(--line);background:var(--panel)}
+  aside textarea{flex:1;resize:none;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;line-height:1.5}
+  .row{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+  .muted{color:var(--muted)}
+  .examples{display:flex;flex-direction:column;gap:4px}
+  .examples button{text-align:left;font-size:12px;padding:4px 7px;background:#131d28}
+  .examples button:hover{background:#1c2a39}
+  section.view{flex:1;display:flex;flex-direction:column;min-width:0}
+  .toolbar{display:flex;gap:8px;align-items:center;padding:7px 12px;border-bottom:1px solid var(--line);background:var(--panel)}
+  .tabs{display:flex;gap:4px}
+  .tabs button{border-radius:6px 6px 0 0;border-bottom:none}
+  .tabs button.active{background:#0d141d;border-color:var(--accent);color:var(--accent)}
+  .spacer{flex:1}
+  #cy{flex:1;min-height:0;background:radial-gradient(circle at 30% 20%,#16202c,#0b1119)}
+  #tablewrap{flex:1;overflow:auto;display:none;background:#0b1119}
+  table{border-collapse:collapse;width:100%;font-size:12px}
+  th,td{border-bottom:1px solid var(--line);padding:6px 9px;vertical-align:top;text-align:left;font-family:ui-monospace,Menlo,Consolas,monospace}
+  th{position:sticky;top:0;background:#16202c;color:var(--muted);font-weight:600}
+  td{white-space:pre-wrap;word-break:break-word;max-width:520px}
+  #status{padding:6px 12px;border-top:1px solid var(--line);background:var(--panel);color:var(--muted);font-size:12px;display:flex;gap:14px;flex-wrap:wrap}
+  #status b{color:var(--ink);font-weight:600}
+  #status .err{color:#ff8b7b}
+  #detail{position:absolute;right:14px;top:64px;width:340px;max-height:70%;overflow:auto;background:#111a24;border:1px solid var(--line);border-radius:10px;padding:12px;display:none;box-shadow:0 10px 30px #0008;z-index:20}
+  #detail h4{margin:0 0 6px;font-size:13px;color:var(--accent)}
+  #detail pre{margin:0;white-space:pre-wrap;font-size:11.5px;color:#cfdbe8}
+  #detail .close{position:absolute;right:8px;top:6px;background:none;border:none;color:var(--muted);font-size:16px}
+  #legend{position:absolute;left:356px;bottom:44px;background:#111a24cc;border:1px solid var(--line);border-radius:8px;padding:7px 10px;font-size:11.5px;display:flex;gap:14px;flex-wrap:wrap;backdrop-filter:blur(4px)}
+  .dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:5px;vertical-align:middle}
+  .dia{display:inline-block;width:8px;height:8px;background:var(--hyp);transform:rotate(45deg);margin-right:6px}
+  .line{display:inline-block;width:16px;height:0;border-top:2px solid var(--ok);margin-right:5px;vertical-align:middle}
+  .line.dash{border-top:2px dashed var(--mut)}
+  .hidden{display:none!important}
+  @media (max-width:820px){aside{width:100%;min-width:0;border-right:none;border-bottom:1px solid var(--line)}main{flex-direction:column}#legend{left:12px;bottom:40px}}
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="brand">AGE<span>Viz</span></div>
+    <div class="conn">
+      <input id="c-host" placeholder="host" value="localhost">
+      <input id="c-port" placeholder="5432" value="5432">
+      <input id="c-db" placeholder="database">
+      <input id="c-user" placeholder="user">
+      <input id="c-pw" type="password" placeholder="password">
+      <button id="btn-connect">Connect</button>
+      <select id="c-graph" title="graph" style="min-width:150px"><option value="">— graphs —</option></select>
+    </div>
+    <div class="spacer"></div>
+    <button id="btn-png" title="download current canvas as PNG">Export PNG</button>
+  </header>
+
+  <main>
+    <aside>
+      <div class="row">
+        <span class="muted">Cypher</span>
+        <span class="spacer"></span>
+        <button id="btn-sqlmode" class="muted" title="toggle raw SQL mode (paste SELECT ... FROM cypher(...))">SQL mode: off</button>
+      </div>
+      <textarea id="query" spellcheck="false">MATCH (a)-[e]->(b) RETURN a, e, b LIMIT 200</textarea>
+      <div class="row">
+        <button class="primary" id="btn-run" style="flex:1">Run (Ctrl+Enter)</button>
+        <button id="btn-clear">Clear</button>
+      </div>
+      <div class="muted" style="font-size:11.5px">Plain Cypher — the RETURN projection is auto-wrapped for AGE. Use SQL mode for anything exotic.</div>
+      <div class="examples">
+        <button data-q="MATCH (n) RETURN n LIMIT 200">show all nodes</button>
+        <button data-q="MATCH (a)-[e]->(b) RETURN a, e, b LIMIT 200">all edges</button>
+        <button data-q="MATCH (a)-[e]->(b) WHERE e.label='ADDRESSES' RETURN a, e, b LIMIT 200">filter by edge label</button>
+        <button data-q="MATCH (a)-[e]->(b) RETURN a, e, b LIMIT 5">small sample (5)</button>
+      </div>
+    </aside>
+
+    <section class="view">
+      <div class="toolbar">
+        <div class="tabs">
+          <button id="tab-graph" class="active">Graph</button>
+          <button id="tab-table">Table</button>
+        </div>
+        <div class="spacer"></div>
+        <span class="muted" id="hint">connect, then run a query</span>
+      </div>
+      <div id="cy"></div>
+      <div id="tablewrap"><table><thead><tr id="thead"></tr></thead><tbody id="tbody"></tbody></table></div>
+      <div id="status"><span id="s-conn">not connected</span><span id="s-rows"></span><span id="s-time"></span><span class="err" id="s-err"></span></div>
+    </section>
+  </main>
+</div>
+
+<div id="legend">
+  <span><i class="dot" style="background:var(--prob)"></i>PROBLEM</span>
+  <span><i class="dia"></i>HYPOTHESIS</span>
+  <span><i class="line"></i>ADDRESSES</span>
+  <span><i class="line dash"></i>MUTATED_FROM</span>
+</div>
+<div id="detail"><button class="close" onclick="document.getElementById('detail').style.display='none'">×</button><h4 id="d-title"></h4><pre id="d-body"></pre></div>
+
+<script>__VIS__</script>
+<script>
+(function(){
+  "use strict";
+  var state = {nodes:[], edges:[], net:null, sqlMode:false, graph:"", connected:false};
+  var $ = function(id){ return document.getElementById(id); };
+  var LABEL_STYLE = {
+    PROBLEM:{shape:"dot",color:"#4a90d9",size:20},
+    HYPOTHESIS:{shape:"diamond",color:"#e8a13a",size:14}
+  };
+
+  function status(text, cls){ var e=$("s-conn"); e.textContent=text; e.className=cls||""; }
+  function fail(msg){ $("s-err").textContent = msg ? ("⚠ " + msg) : ""; status(msg? "error":"connected", msg? "err":""); }
+  function clearErr(){ $("s-err").textContent = ""; }
+
+  function post(path, body){
+    return fetch(path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body||{})})
+      .then(function(r){ return r.json().then(function(j){ if(!r.ok) throw new Error(j.error||("HTTP "+r.status)); return j; }); });
+  }
+
+  function connect(useServer){
+    clearErr();
+    var cfg = {host:$("c-host").value.trim(), port:+$("c-port").value||5432,
+               database:$("c-db").value.trim(), user:$("c-user").value.trim(),
+               password:$("c-pw").value, graph:$("c-graph").value, use_server:!!useServer};
+    status("connecting…");
+    post("/api/connect", cfg).then(function(j){
+      state.connected = true;
+      state.graph = j.graph || "";
+      var sel = $("c-graph"); sel.innerHTML = "";
+      (j.graphs||[]).forEach(function(g){
+        var o=document.createElement("option"); o.value=g; o.textContent=g;
+        if(g===j.graph) o.selected=true; sel.appendChild(o);
+      });
+      var mv = j.server_version || {};
+      status("connected · " + (mv.age?("AGE "+mv.age):"AGE") + (mv.postgres?(" · "+mv.postgres):"") + " · " + (j.graphs||[]).length + " graphs");
+      $("s-err").textContent="";
+      run();
+    }).catch(function(e){ fail(e.message); });
+  }
+
+  function run(){
+    clearErr();
+    var q = $("query").value.trim(); if(!q) return;
+    $("hint").textContent = "running…";
+    post("/api/query",{query:q, mode: state.sqlMode?"sql":"cypher", graph:state.graph})
+      .then(function(j){
+        $("s-rows").textContent = j.rowCount + " rows";
+        $("s-time").textContent = " · " + j.ms + " ms";
+        $("hint").textContent = j.sql ? j.sql.slice(0,90) : "";
+        render(j.rows||[], j.columns||[]);
+      }).catch(function(e){ fail(e.message); $("hint").textContent=""; });
+  }
+
+  function keyOf(label, props, id){
+    var p = props||{};
+    if(p.name) return String(p.name);
+    if(p.title) return String(p.title);
+    if(p.id) return String(p.id);
+    return label + " " + (id===undefined? "": id);
+  }
+
+  function build(rows){
+    var nodes = {}, edges = [], seen = {};
+    function collect(cell){
+      if(!cell) return;
+      if(Array.isArray(cell)){ cell.forEach(collect); return; }   // path
+      if(typeof cell !== "object" || !cell.label) return;
+      var props = cell.properties || {};
+      var isEdge = (cell.start_id !== undefined && cell.end_id !== undefined);
+      if(isEdge){
+        var key = cell.id + ":" + cell.start_id + "->" + cell.end_id;
+        if(!seen["e"+key]){ seen["e"+key]=1; edges.push({from:cell.start_id,to:cell.end_id,
+          label:props.outcome||"", etype:cell.label, title:cell.label+(props.outcome?(" · "+props.outcome):""),
+          properties:props}); }
+      } else {
+        if(!nodes[cell.id]){
+          var st = LABEL_STYLE[cell.label] || {shape:"box",color:"#9aa7b8",size:12};
+          nodes[cell.id] = {id:cell.id, label:keyOf(cell.label,props,cell.id), shape:st.shape,
+            size:st.size, color:{background:st.color,border:"#0b1119"},
+            title:cell.label+"\n"+JSON.stringify(props,null,1).slice(0,300),
+            properties:props, nlabel:cell.label};
+        }
+      }
+    }
+    rows.forEach(function(row){ for(var k in row) collect(row[k]); });
+    return {nodes:Object.keys(nodes).map(function(k){return nodes[k];}), edges:edges};
+  }
+
+  function render(rows, columns){
+    var g = build(rows);
+    state.nodes = g.nodes; state.edges = g.edges;
+    if(state.net){ state.net.destroy(); state.net=null; }
+    var edgeOpts = {
+      arrows:{to:{enabled:true,scaleFactor:0.7}},
+      color:{color:"#2a7f7f", highlight:"#7fd4d4", opacity:0.75},
+      smooth:{type:"continuous"}, font:{color:"#b9c8d8",size:10}
+    };
+    var data = {nodes:new vis.DataSet(g.nodes), edges:new vis.DataSet(g.edges.map(function(e){
+      var o = Object.assign({},edgeOpts);
+      if(e.etype==="MUTATED_FROM"){ o.color={color:"#c9962c",opacity:0.95}; o.dashes=true; }
+      return Object.assign({},e,o);
+    }))};
+    state.net = new vis.Network($("cy"), data, {
+      nodes:{borderWidth:1.5, font:{color:"#dfe9f5",size:11}},
+      physics:{stabilization:{iterations:220}, barnesHut:{gravitationalConstant:-9000, springLength:140}},
+      interaction:{hover:true, tooltipDelay:120, multiselect:false}
+    });
+    state.net.on("click", function(p){
+      if(!p.nodes.length){ $("detail").style.display="none"; return; }
+      var n = state.net.body.data.nodes.get(p.nodes[0]);
+      $("d-title").textContent = n.nlabel + " · " + n.label;
+      $("d-body").textContent = JSON.stringify(n.properties,null,2);
+      $("detail").style.display="block";
+    });
+    $("hint").textContent = g.nodes.length+" nodes · "+g.edges.length+" edges";
+    renderTable(rows, columns);
+  }
+
+  function renderTable(rows, columns){
+    var head = $("thead"), body=$("tbody");
+    head.innerHTML = ""; body.innerHTML="";
+    if(!rows.length){ head.innerHTML = "<th>(no rows)</th>"; return; }
+    columns.forEach(function(c){ var th=document.createElement("th"); th.textContent=c; head.appendChild(th); });
+    var frag = document.createDocumentFragment();
+    rows.forEach(function(r){
+      var tr=document.createElement("tr");
+      columns.forEach(function(c){
+        var td=document.createElement("td");
+        var v=r[c];
+        td.textContent = typeof v==="string"? v : JSON.stringify(v,null,1);
+        tr.appendChild(td);
+      });
+      frag.appendChild(tr);
+    });
+    body.appendChild(frag);
+  }
+
+  function tab(which){
+    var graphMode = which==="graph";
+    $("tab-graph").classList.toggle("active", graphMode);
+    $("tab-table").classList.toggle("active", !graphMode);
+    $("cy").style.display = graphMode? "block":"none";
+    $("tablewrap").style.display = graphMode? "none":"block";
+    $("legend").classList.toggle("hidden", !graphMode);
+    if(graphMode && state.net){ state.net.redraw(); }
+  }
+
+  $("btn-connect").onclick = function(){ connect(false); };
+  $("btn-run").onclick = run;
+  $("btn-clear").onclick = function(){ $("query").value=""; $("query").focus(); };
+  $("tab-graph").onclick = function(){ tab("graph"); };
+  $("tab-table").onclick = function(){ tab("table"); };
+  $("btn-sqlmode").onclick = function(){
+    state.sqlMode = !state.sqlMode;
+    this.textContent = "SQL mode: " + (state.sqlMode? "on":"off");
+    this.style.color = state.sqlMode? "var(--accent)":"";
+    $("query").value = state.sqlMode
+      ? "SELECT * FROM cypher('graph', $$ MATCH (a)-[e]->(b) RETURN a, e, b LIMIT 50 $$) AS (a agtype, e agtype, b agtype)"
+      : "MATCH (a)-[e]->(b) RETURN a, e, b LIMIT 200";
+  };
+  $("btn-png").onclick = function(){
+    if(!state.net) return;
+    var canvas = $("cy").querySelector("canvas");
+    if(!canvas) return;
+    var a=document.createElement("a"); a.download="ageviz-graph.png";
+    a.href=canvas.toDataURL("image/png"); a.click();
+  };
+  document.querySelectorAll(".examples button").forEach(function(b){
+    b.onclick = function(){ $("query").value = b.getAttribute("data-q"); run(); };
+  });
+  $("c-graph").onchange = function(){ state.graph = this.value; run(); };
+  $("query").addEventListener("keydown", function(e){
+    if((e.ctrlKey||e.metaKey) && e.key==="Enter"){ e.preventDefault(); run(); }
+  });
+
+  tab("graph");
+  fetch("/api/config").then(function(r){return r.json();}).then(function(c){
+    if(c.auto){
+      $("c-host").value=c.host; $("c-port").value=c.port;
+      $("c-db").value=c.database; $("c-user").value=c.user;
+      $("c-pw").value=""; connect(true);
+    }
+  }).catch(function(){});
+})();
+</script>
+</body>
+</html>

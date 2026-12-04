@@ -1,0 +1,71 @@
+# AGEViz
+
+**A graph viewer for Apache AGE that actually draws `MATCH ... RETURN a, e, b`.**
+
+Every stock AGE viewer fails at this. We verified it against a live AGE 1.6.0 instance:
+
+| Viewer | Table view | Graph view for cypher results | Cause |
+|---|---|---|---|
+| `skaiworldwide/agviewer` | works | **blank** | backend never sends `metadata.rows`, which its own frontend reads; the generic vertex/edge builder in the bundle has no call site — only an AgensGraph `la_*` path renderer is wired |
+| `apache/age-viewer` (upstream, 2024-03) | works | **blank** | cypher results render table-only; graph components consume AgensGraph graph-result format |
+| **AGEViz** | works | **works** | builds nodes and edges from agtype vertices/edges/paths directly |
+
+*Screenshot coming with v0.1.0 — the UI smoke test is tracked in the issue tracker.*
+
+## Quickstart
+
+```bash
+docker run -p 8000:8000 ghcr.io/deep-ontology/ageviz:latest
+# or
+docker build -t ageviz . && docker run -p 8000:8000 ageviz
+```
+
+Open <http://localhost:8000>, enter host / port / database / user / password, click **Connect**, then **Run**.
+
+Optional server-side defaults (so the password never touches the browser):
+
+```bash
+docker run -p 8000:8000 \
+  -e AGEV_HOST=127.0.0.1 -e AGEV_PORT=5432 \
+  -e AGEV_DB=postgres -e AGEV_USER=postgres -e AGEV_PASSWORD=secret \
+  -e AGEV_GRAPH=my_graph ageviz
+```
+
+## What it does
+
+- **Plain Cypher in, graph out.** You type
+  `MATCH (a)-[e]->(b) RETURN a, e, b LIMIT 200` — the backend generates the
+  `SELECT * FROM cypher('graph', $$ ... $$) AS (a agtype, e agtype, b agtype)`
+  boilerplate from your `RETURN` projection. No column declarations, ever.
+- **agtype → JSON** for vertices, edges and paths (`::vertex` / `::edge` suffixes stripped, paths unpacked recursively).
+- **Graph and table tabs** over the same result, node inspection on click, PNG export.
+- **Zero frontend build.** One HTML file with vis-network inlined — no CDN, no npm, works offline.
+- **Session-scoped connections.** Credentials live server-side; the browser only posts them once on connect.
+
+## Requirements
+
+- PostgreSQL 17, 18 or 19 (with the AGE extension installed)
+- Apache AGE 1.5 / 1.6 / 1.7 — see the compatibility matrix in [docs/compatibility.md](docs/compatibility.md) *(tracked: PG 19 support depends on an upstream AGE release; latest stable AGE 1.7.0 targets PG 18)*
+
+## Configuration
+
+| Env var | Meaning |
+|---|---|
+| `PORT` | HTTP port (default `8000`) |
+| `AGEV_HOST` / `AGEV_PORT` | default database host/port |
+| `AGEV_DB` / `AGEV_USER` / `AGEV_PASSWORD` | default credentials |
+| `AGEV_GRAPH` | default graph |
+
+When `AGEV_HOST` and `AGEV_USER` are set, the UI auto-connects and the password field can stay empty.
+
+## Development
+
+```bash
+python3 build_html.py          # inlines vis-network into index.html
+python3 -m unittest discover -s tests -v
+python3 app.py                 # http://localhost:8000
+```
+
+## Licence
+
+Apache-2.0. See [LICENSE](LICENSE).

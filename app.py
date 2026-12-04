@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""AGEViz — a working graph viewer for Apache AGE.
+
+Single-file backend: session-backed connections, auto-wraps plain Cypher so the
+user never writes the SELECT ... FROM cypher(...) AS (...) boilerplate, parses
+agtype into JSON, and serves a self-contained frontend (no CDN, no build step).
+"""
+import json
+import os
+import re
+import secrets
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.cookies import SimpleCookie
+from urllib.parse import urlparse
+
+import psycopg2
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SESSIONS = {}
+LOCK = threading.Lock()
+IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+SERVER_CONN = {
+    "host": os.environ.get("AGEV_HOST", ""),
+    "port": int(os.environ.get("AGEV_PORT", "5432") or 5432),
+    "database": os.environ.get("AGEV_DB", ""),
+    "user": os.environ.get("AGEV_USER", ""),
+    "password": os.environ.get("AGEV_PASSWORD", ""),
+    "graph": os.environ.get("AGEV_GRAPH", ""),
+}
+AUTO_CONNECT = bool(SERVER_CONN["host"] and SERVER_CONN["user"])
+
+
+def parse_agtype(value):
+    """agtype comes back as text: {...}::vertex, [...]::path, bare scalars."""
+    if value is None:
+        return None
+    s = str(value)
+    s = re.sub(r"::(vertex|edge|path)\b", "", s)
+    s = re.sub(r"::[A-Za-z_][A-Za-z0-9_]*\s*$", "", s)  # ::text, ::numeric, ...
+    try:
+        return json.loads(s)
+    except Exception:
+        if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+            return s[1:-1]
+        return s
+
+
+def split_top_level(text, sep=","):
+    parts, depth, quote, buf = [], 0, None, []
+    for ch in text:
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+            continue
+        if ch in "'\"`":
+            quote = ch
+            buf.append(ch)
+            continue
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        if ch == sep and depth == 0:
+            parts.append("".join(buf).strip())
+            buf = []
+            continue
+        buf.append(ch)
+    if "".join(buf).strip():
+        parts.append("".join(buf).strip())
+    return parts
+
+
+def return_columns(cypher):
+    """Count the RETURN projection so we can generate positional agtype columns.
+
+    AGE requires every returned column to be declared; the names are arbitrary,
+    only arity matters.  We therefore split the final RETURN clause on top-level
+    commas and derive a friendly name per item.
+    """
+    stripped = cypher.strip().rstrip(";")
+    matches = [m for m in re.finditer(r"\bRETURN\b", stripped, re.I)]
+    if not matches:
+        raise ValueError("query has no RETURN clause")
+    clause = stripped[matches[-1].end():]
+    # stop at ORDER BY / SKIP / LIMIT
+    clause = re.split(r"\b(ORDER\s+BY|SKIP|LIMIT)\b", clause, flags=re.I)[0]
+    items = [i for i in split_top_level(clause) if i]
+    if not items:
+        raise ValueError("empty RETURN clause")
+    names = []
+    for i, item in enumerate(items, 1):
+        m = re.search(r"\bAS\s+([A-Za-z_][A-Za-z0-9_]*)\s*$", item, re.I)
+        if m:
+            names.append(m.group(1))
+        elif re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", item):
+            names.append(item)
+        else:
+            names.append(f"col{i}")
+    return names
+
+
+def connect_db(cfg):
+    conn = psycopg2.connect(
+        host=cfg["host"], port=int(cfg.get("port") or 5432),
+        dbname=cfg["database"], user=cfg["user"],
+        password=cfg.get("password") or "",
+        connect_timeout=12,
+    )
+    conn.autocommit = True
+    cur = conn.cursor()
+    cur.execute("LOAD 'age'")
+    cur.execute('SET search_path = ag_catalog, "$user", public')
+    return conn
+
+
+class Session:
+    def __init__(self):
+        self.conn = None
+        self.cfg = None
+        self.lock = threading.Lock()
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    # ---------- helpers ----------
+    def _send(self, code, body, ctype="application/json", extra=None):
+        raw = body if isinstance(body, bytes) else (
+            json.dumps(body).encode() if ctype == "application/json" else str(body).encode())
+        self.send_response(code)
+        self.send_header("Content-Type", ctype + ("; charset=utf-8" if ctype.startswith("text/") else ""))
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _cookie_sid(self):
+        raw = self.headers.get("Cookie", "")
+        if not raw:
+            return None, None
+        c = SimpleCookie()
+        c.load(raw)
+        if "agev_sid" in c:
+            return c["agev_sid"].value, None
+        return None, None
+
+    def _session(self, create=True):
+        sid, _ = self._cookie_sid()
+        with LOCK:
+            if sid and sid in SESSIONS:
+                return sid, SESSIONS[sid], False
+        if not create:
+            return None, None, False
+        sid = secrets.token_urlsafe(18)
+        sess = Session()
+        with LOCK:
+            SESSIONS[sid] = sess
+        return sid, sess, True
+
+    def _body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if not n:
+            return {}
+        return json.loads(self.rfile.read(n).decode("utf-8", "replace"))
+
+    # ---------- routes ----------
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path in ("/", "/index.html"):
+            with open(os.path.join(HERE, "index.html"), "rb") as f:
+                return self._send(200, f.read(), "text/html")
+        if path == "/api/config":
+            return self._send(200, {
+                "auto": AUTO_CONNECT,
+                "host": SERVER_CONN["host"] if AUTO_CONNECT else "",
+                "port": SERVER_CONN["port"],
+                "database": SERVER_CONN["database"] if AUTO_CONNECT else "",
+                "user": SERVER_CONN["user"] if AUTO_CONNECT else "",
+                "graph": SERVER_CONN["graph"] if AUTO_CONNECT else "",
+            })
+        if path == "/api/health":
+            return self._send(200, {"ok": True, "sessions": len(SESSIONS)})
+        return self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        try:
+            if path == "/api/connect":
+                return self._connect(self._body())
+            if path == "/api/graphs":
+                return self._graphs()
+            if path == "/api/query":
+                return self._query(self._body())
+            if path == "/api/disconnect":
+                sid, sess, _ = self._session(create=False)
+                if sess and sess.conn:
+                    sess.conn.close()
+                with LOCK:
+                    SESSIONS.pop(sid, None)
+                return self._send(200, {"ok": True})
+        except psycopg2.Error as e:
+            msg = str(e).strip().splitlines()[0] if str(e).strip() else "database error"
+            return self._send(400, {"error": msg})
+        except Exception as e:
+            return self._send(400, {"error": str(e)})
+        return self._send(404, {"error": "not found"})
+
+    def _connect(self, body):
+        cfg = {
+            "host": (body.get("host") or "").strip(),
+            "port": body.get("port") or 5432,
+            "database": (body.get("database") or "").strip(),
+            "user": (body.get("user") or "").strip(),
+            "password": body.get("password") or "",
+            "graph": (body.get("graph") or "").strip(),
+        }
+        if body.get("use_server") or not cfg["host"]:
+            cfg = dict(SERVER_CONN, graph=cfg["graph"] or SERVER_CONN["graph"])
+        if not cfg["host"] or not cfg["user"]:
+            raise ValueError("host and user are required")
+        conn = connect_db(cfg)
+        sid, sess, new = self._session()
+        with sess.lock:
+            if sess.conn:
+                try:
+                    sess.conn.close()
+                except Exception:
+                    pass
+            sess.conn, sess.cfg = conn, cfg
+        graphs = [r[0] for r in self._fetch_all(conn, "SELECT name FROM ag_catalog.ag_graph")]
+        graph = cfg["graph"] if cfg["graph"] in graphs else (graphs[0] if graphs else "")
+        sess.cfg["graph"] = graph
+        extra = {"Set-Cookie": f"agev_sid={sid}; Path=/; HttpOnly; SameSite=Lax"} if new else None
+        return self._send(200, {"ok": True, "graphs": graphs, "graph": graph,
+                                "server_version": self._server_version(conn)}, extra=extra)
+
+    def _graphs(self):
+        _, sess, _ = self._session()
+        graphs = [r[0] for r in self._fetch_all(sess.conn, "SELECT name FROM ag_catalog.ag_graph")]
+        return self._send(200, {"graphs": graphs, "graph": sess.cfg.get("graph", "")})
+
+    def _server_version(self, conn):
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT extversion FROM pg_extension WHERE extname='age'")
+            row = cur.fetchone()
+            cur.execute("SELECT version()")
+            return {"age": row[0] if row else None, "postgres": cur.fetchone()[0].split(",")[0]}
+        except Exception:
+            return {}
+
+    @staticmethod
+    def _fetch_all(conn, sql, params=None):
+        cur = conn.cursor()
+        cur.execute(sql, params)
+        return cur.fetchall()
+
+    def _query(self, body):
+        _, sess, _ = self._session()
+        if not sess or not sess.conn:
+            return self._send(401, {"error": "not connected"})
+        mode = body.get("mode") or "cypher"
+        text = (body.get("query") or "").strip()
+        graph = (body.get("graph") or sess.cfg.get("graph") or "").strip()
+        if not text:
+            raise ValueError("empty query")
+        if graph and not IDENT.match(graph):
+            raise ValueError("invalid graph name")
+        t0 = time.time()
+        with sess.lock:
+            if mode == "sql":
+                sql = text.rstrip(";")
+                names = None
+            else:
+                names = return_columns(text)
+                cols = ", ".join(f"{n} agtype" for n in names)
+                sql = f"SELECT * FROM cypher('{graph}', $${text}$$) AS ({cols})"
+            cur = sess.conn.cursor()
+            cur.execute(sql)
+            desc = [d[0] for d in cur.description] if cur.description else []
+            raw = cur.fetchall()
+        rows = [{desc[i]: parse_agtype(v) for i, v in enumerate(r)} for r in raw]
+        return self._send(200, {"columns": desc, "rows": rows, "rowCount": len(rows),
+                                "ms": int((time.time() - t0) * 1000), "sql": sql})
+
+
+def main():
+    port = int(os.environ.get("PORT", "8000"))
+    srv = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    print(f"AGEViz listening on :{port} (auto-connect={'yes' if AUTO_CONNECT else 'no'})", flush=True)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

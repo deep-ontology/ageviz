@@ -1,0 +1,29 @@
+services:
+  ageviz:
+    build: .
+    image: ageviz:latest
+    ports:
+      - "8000:8000"
+    environment:
+      # Optional: pre-fill the connection form server-side.
+      AGEV_HOST: ${AGEV_HOST:-}
+      AGEV_PORT: ${AGEV_PORT:-5432}
+      AGEV_DB: ${AGEV_DB:-}
+      AGEV_USER: ${AGEV_USER:-}
+      AGEV_PASSWORD: ${AGEV_PASSWORD:-}
+      AGEV_GRAPH: ${AGEV_GRAPH:-}
+    restart: unless-stopped
+
+  # Minimal Apache AGE database for trying the viewer out.
+  # Bring your own data, or connect AGEViz to an existing instance instead.
+  age:
+    image: apache/age:latest
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+    ports:
+      - "5432:5432"
+    volumes:
+      - age-data:/var/lib/postgresql/data
+
+volumes:
+  age-data:
