@@ -1,0 +1,20 @@
+AGEViz
+Copyright 2026 AGEViz contributors
+
+This product includes software developed as part of the AGEViz project.
+
+This product is licensed under the Apache License, Version 2.0
+(http://www.apache.org/licenses/LICENSE-2.0).
+
+=========================================================================
+Third-party components
+=========================================================================
+
+This distribution bundles the following third-party software:
+
+* vis-network 9.1.2 (bundled as vendor/vis-network.min.js)
+  Copyright (c) 2011-2017 Almende B.V, http://almende.com
+  Copyright (c) 2017-2019 visjs contributors, https://github.com/visjs
+  Dual-licensed under the Apache License, Version 2.0 or the MIT License
+  (vis-network may be distributed under either).
+  https://visjs.github.io/vis-network/

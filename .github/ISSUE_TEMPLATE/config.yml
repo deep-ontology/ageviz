@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Apache AGE questions
+    url: https://groups.google.com/g/apache-age
+    about: General questions about Apache AGE itself (not AGEViz) belong upstream.

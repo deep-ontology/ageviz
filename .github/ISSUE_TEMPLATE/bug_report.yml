@@ -1,0 +1,47 @@
+name: Bug report
+description: Report a problem with AGEViz (rendering, parsing, connection).
+labels: [bug]
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Include the exact Cypher you ran and what the viewer showed (or didn't).
+      placeholder: A clear description of the bug.
+    validations:
+      required: true
+  - type: textarea
+    id: cypher
+    attributes:
+      label: Cypher query
+      description: The query that triggered the issue, plus a sample of the AGE response if you have it.
+      placeholder: "MATCH (a)-[e]->(b) RETURN a, e, b LIMIT 50"
+    validations:
+      required: true
+  - type: dropdown
+    id: environment
+    attributes:
+      label: Environment
+      options:
+        - Docker image (ghcr.io/deep-ontology/ageviz)
+        - Local run (python app.py)
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: age-version
+    attributes:
+      label: Apache AGE / PostgreSQL version
+      options:
+        - AGE 1.5 / PG 17
+        - AGE 1.6 / PG 17
+        - Other / not sure
+    validations:
+      required: false
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / console output
+      render: shell
+    validations:
+      required: false

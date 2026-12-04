@@ -1,0 +1,24 @@
+name: Feature request
+description: Suggest an improvement to AGEViz.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to visualise or do that AGEViz can't handle today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: What you'd like to happen. Keep it minimal — AGEViz is deliberately no-build, no-CDN.
+    validations:
+      required: true
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Constraints acknowledged
+      options:
+        - label: This can be done without a build step or external CDN.

@@ -1,5 +1,8 @@
 # AGEViz
 
+[![CI](https://github.com/deep-ontology/ageviz/actions/workflows/ci.yml/badge.svg)](https://github.com/deep-ontology/ageviz/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
 **A graph viewer for Apache AGE that actually draws `MATCH ... RETURN a, e, b`.**
 
 Every stock AGE viewer fails at this. We verified it against a live AGE 1.6.0 instance:
