@@ -31,6 +31,8 @@ SERVER_CONN = {
     "graph": os.environ.get("AGEV_GRAPH", ""),
 }
 AUTO_CONNECT = bool(SERVER_CONN["host"] and SERVER_CONN["user"])
+APP_VERSION = os.environ.get("AGEVIZ_VERSION", "dev")
+STARTED_AT = time.time()
 
 
 def parse_agtype(value):
@@ -189,6 +191,11 @@ class Handler(BaseHTTPRequestHandler):
             })
         if path == "/api/health":
             return self._send(200, {"ok": True, "sessions": len(SESSIONS)})
+        if path == "/healthz":
+            return self._send(200, {"ok": True})
+        if path == "/version":
+            return self._send(200, {"name": "AGEViz", "version": APP_VERSION,
+                                    "uptime_s": int(time.time() - STARTED_AT)})
         return self._send(404, {"error": "not found"})
 
     def do_POST(self):
@@ -294,10 +301,23 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    import signal
     port = int(os.environ.get("PORT", "8000"))
     srv = ThreadingHTTPServer(("0.0.0.0", port), Handler)
-    print(f"AGEViz listening on :{port} (auto-connect={'yes' if AUTO_CONNECT else 'no'})", flush=True)
-    srv.serve_forever()
+
+    def _stop(signum, _frame):
+        # shutdown() blocks until serve_forever's loop exits, so it must not
+        # run on the same thread the signal handler occupies.
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+    print(f"AGEViz {APP_VERSION} listening on :{port} (auto-connect={'yes' if AUTO_CONNECT else 'no'})", flush=True)
+    try:
+        srv.serve_forever()
+    finally:
+        srv.server_close()
+        print("AGEViz shut down cleanly", flush=True)
 
 
 if __name__ == "__main__":

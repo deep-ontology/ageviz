@@ -1,6 +1,9 @@
 services:
   ageviz:
-    build: .
+    build:
+      context: .
+      args:
+        AGEVIZ_VERSION: ${AGEVIZ_VERSION:-dev}
     image: ageviz:latest
     ports:
       - "8000:8000"
@@ -24,6 +27,8 @@ services:
       - "5432:5432"
     volumes:
       - age-data:/var/lib/postgresql/data
+      # Demo graph, created on first boot of a fresh volume only.
+      - ./scripts/seed_graph.sql:/docker-entrypoint-initdb.d/00_seed_graph.sql:ro
 
 volumes:
   age-data:
