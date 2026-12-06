@@ -18,10 +18,19 @@ Every stock AGE viewer fails at this. We verified it against a live AGE 1.6.0 in
 ## Quickstart
 
 ```bash
-docker run -p 8000:8000 ghcr.io/deep-ontology/ageviz:latest
+docker run -p 8000:8000 ghcr.io/elfayoumi/ageviz:latest
 # or
 docker build -t ageviz . && docker run -p 8000:8000 ageviz
 ```
+
+The release workflow publishes the same multi-arch image (`linux/amd64`, `linux/arm64`,
+same manifest digest) under two GHCR namespaces:
+
+- `ghcr.io/elfayoumi/ageviz` — public pull, no login required.
+- `ghcr.io/deep-ontology/ageviz` — org namespace, currently private, so it needs
+  `echo "$GITHUB_TOKEN" | docker login ghcr.io -u <you> --password-stdin` first.
+
+Tags on both: `latest`, `<minor>` (e.g. `0.1`), and the exact version (`0.1.1`).
 
 Open <http://localhost:8000>, enter host / port / database / user / password, click **Connect**, then **Run**.
 
