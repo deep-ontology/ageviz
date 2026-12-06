@@ -241,8 +241,15 @@ function rO(g,t,A,e){if("a"===A&&!e)throw new TypeError("Private accessor was de
   var PALETTE=["#e05c48","#e0b848","#aee048","#52e048","#48e099","#48cce0","#4870e0","#7b48e0","#d648e0","#e0488f"];
   var labelColor={};
   function colorOf(l){
-    if(!labelColor[l]){ var h=0; for(var i=0;i<l.length;i++){ h=(h*131+l.charCodeAt(i))>>>0; } labelColor[l]=PALETTE[h%PALETTE.length]; }
-    return {shape:"ellipse", color:labelColor[l], size:14};
+    if(labelColor[l]) return {shape:"ellipse", color:labelColor[l], size:14};
+    var h=0; for(var i=0;i<l.length;i++){ h=(h*131+l.charCodeAt(i))>>>0; }
+    var used={}; for(var k in labelColor){ used[labelColor[k]]=1; }
+    var c=h%PALETTE.length;
+    if(Object.keys(used).length<PALETTE.length){
+      while(used[PALETTE[c]]){ c=(c+1)%PALETTE.length; }
+    }
+    labelColor[l]=PALETTE[c];
+    return {shape:"ellipse", color:PALETTE[c], size:14};
   }
   var KEY_PROPS=["name","title","label","handle","summary","question","problem","claim","symptom",
                  "description","text","content","value","entity","topic","key","source","url","path","file"];
