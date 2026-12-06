@@ -189,7 +189,7 @@
       }).catch(function(e){ fail(e.message); $("hint").textContent=""; });
   }
 
-  var PALETTE=["#4a90d9","#3fb950","#e8a13a","#bc8cff","#29c1c9","#f85149","#d4a017","#ff9b71","#7ee787","#db61f2","#56d364","#f778ba","#a5d6ff","#e3b341"];
+  var PALETTE=["#e05c48","#e0b848","#aee048","#52e048","#48e099","#48cce0","#4870e0","#7b48e0","#d648e0","#e0488f"];
   var labelColor={};
   function colorOf(l){
     if(!labelColor[l]){ var h=0; for(var i=0;i<l.length;i++){ h=(h*131+l.charCodeAt(i))>>>0; } labelColor[l]=PALETTE[h%PALETTE.length]; }
