@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>AGEViz — Apache AGE graph viewer</title>
 <style>
-  :root{--bg:#0f1620;--panel:#161f2b;--line:#243244;--ink:#e8eef6;--muted:#8fa3ba;--accent:#4aa3df;--prob:#4a90d9;--hyp:#e8a13a;--ok:#2a7f7f;--mut:#c9962c}
+  :root{--bg:#0f1620;--panel:#161f2b;--line:#243244;--ink:#e8eef6;--muted:#8fa3ba;--accent:#4aa3df;--prob:#4a90d9;--hyp:#e8a13a;--ok:#2a7f7f;--mut:#c9962c;--green:#3fb950}
   *{box-sizing:border-box}
   html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);font:13px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,DejaVu Sans,sans-serif}
   .app{display:flex;flex-direction:column;height:100%}
@@ -20,6 +20,10 @@
   button.primary:hover{filter:brightness(1.08)}
   .conn{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
   .conn input{width:110px}
+  .conn .field{display:flex;flex-direction:column;gap:2px}
+  .conn .field>b{font-size:9.5px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+  #s-conn.ok{color:var(--green);font-weight:600}
+  #legend .sw{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:5px;vertical-align:middle}
   .conn input#c-port{width:62px}
   .conn input#c-db{width:120px}
   .conn input#c-user{width:90px}
@@ -65,13 +69,13 @@
   <header>
     <div class="brand">AGE<span>Viz</span></div>
     <div class="conn">
-      <input id="c-host" placeholder="host" value="localhost">
-      <input id="c-port" placeholder="5432" value="5432">
-      <input id="c-db" placeholder="database">
-      <input id="c-user" placeholder="user">
-      <input id="c-pw" type="password" placeholder="password">
+      <span class="field"><b>Host</b><input id="c-host" placeholder="server address" value="localhost"></span>
+      <span class="field"><b>Port</b><input id="c-port" placeholder="5432" value="5432"></span>
+      <span class="field"><b>Database</b><input id="c-db" placeholder="database name"></span>
+      <span class="field"><b>User</b><input id="c-user" placeholder="user name"></span>
+      <span class="field"><b>Pass</b><input id="c-pw" type="password" placeholder="secret"></span>
+      <span class="field"><b>Graph</b><select id="c-graph" title="graph" style="min-width:150px"><option value="">— graphs —</option></select></span>
       <button id="btn-connect">Connect</button>
-      <select id="c-graph" title="graph" style="min-width:150px"><option value="">— graphs —</option></select>
     </div>
     <div class="spacer"></div>
     <button id="btn-png" title="download current canvas as PNG">Export PNG</button>
@@ -157,7 +161,16 @@
         if(g===j.graph) o.selected=true; sel.appendChild(o);
       });
       var mv = j.server_version || {};
-      status("connected · " + (mv.age?("AGE "+mv.age):"AGE") + (mv.postgres?(" · "+mv.postgres):"") + " · " + (j.graphs||[]).length + " graphs");
+      var sv = state.serverCfg || {};
+      var hst = cfg.host || sv.host || "?";
+      var prt = cfg.port || sv.port || 5432;
+      var dbs = cfg.database || sv.database || "?";
+      state.connLabel = hst + ":" + prt + " / " + dbs;
+      status("\u25cf Connected to " + state.connLabel +
+             "  \u00b7  user " + (cfg.user || sv.user || "?") +
+             "  \u00b7  graph " + (j.graph || "\u2014") +
+             "  \u00b7  " + (j.graphs||[]).length + " graphs" +
+             (mv.age ? ("  \u00b7  AGE " + mv.age) : ""), "ok");
       $("s-err").textContent="";
       run();
     }).catch(function(e){ fail(e.message); });
@@ -176,12 +189,29 @@
       }).catch(function(e){ fail(e.message); $("hint").textContent=""; });
   }
 
+  var PALETTE=["#e05c48","#e0b848","#aee048","#52e048","#48e099","#48cce0","#4870e0","#7b48e0","#d648e0","#e0488f"];
+  var labelColor={};
+  function colorOf(l){
+    if(labelColor[l]) return {shape:"ellipse", color:labelColor[l], size:14};
+    var h=0; for(var i=0;i<l.length;i++){ h=(h*131+l.charCodeAt(i))>>>0; }
+    var used={}; for(var k in labelColor){ used[labelColor[k]]=1; }
+    var c=h%PALETTE.length;
+    if(Object.keys(used).length<PALETTE.length){
+      while(used[PALETTE[c]]){ c=(c+1)%PALETTE.length; }
+    }
+    labelColor[l]=PALETTE[c];
+    return {shape:"ellipse", color:PALETTE[c], size:14};
+  }
+  var KEY_PROPS=["name","title","label","handle","summary","question","problem","claim","symptom",
+                 "description","text","content","value","entity","topic","key","source","url","path","file"];
   function keyOf(label, props, id){
-    var p = props||{};
-    if(p.name) return String(p.name);
-    if(p.title) return String(p.title);
-    if(p.id) return String(p.id);
-    return label + " " + (id===undefined? "": id);
+    var p = props||{}, v = null, k;
+    for(var i=0;i<KEY_PROPS.length;i++){ k=KEY_PROPS[i];
+      if(p[k]!==undefined && p[k]!==null && String(p[k]).trim()!==""){ v=String(p[k]); break; } }
+    if(v===null){ for(k in p){ if(typeof p[k]==="string" && p[k].trim()){ v=p[k]; break; } } }
+    if(v===null){ v="#"+String(id===undefined? label : id).slice(-6); }
+    v=v.replace(/\s+/g," ").trim();
+    return v.length>36 ? v.slice(0,35)+"…" : v;
   }
 
   function build(rows){
@@ -199,7 +229,7 @@
           properties:props}); }
       } else {
         if(!nodes[cell.id]){
-          var st = LABEL_STYLE[cell.label] || {shape:"box",color:"#9aa7b8",size:12};
+          var st = LABEL_STYLE[cell.label] || colorOf(cell.label);
           nodes[cell.id] = {id:cell.id, label:keyOf(cell.label,props,cell.id), shape:st.shape,
             size:st.size, color:{background:st.color,border:"#0b1119"},
             title:cell.label+"\n"+JSON.stringify(props,null,1).slice(0,300),
@@ -211,9 +241,22 @@
     return {nodes:Object.keys(nodes).map(function(k){return nodes[k];}), edges:edges};
   }
 
+  function updateLegend(nodes){
+    if(!nodes || !nodes.length) return;
+    var counts={};
+    nodes.forEach(function(n){ var k=n.nlabel||"?"; counts[k]=(counts[k]||0)+1; });
+    var keys=Object.keys(counts).sort(function(a,b){ return counts[b]-counts[a] || (a<b?-1:1); }).slice(0,14);
+    var items=keys.map(function(k){
+      var col=(LABEL_STYLE[k]||colorOf(k)).color;
+      return '<span title="'+counts[k]+' nodes"><i class="sw" style="background:'+col+'"></i>'+k+' '+counts[k]+'</span>';
+    });
+    $("legend").innerHTML=items.join("")+'<span><i class="line"></i>edge</span>';
+  }
+
   function render(rows, columns){
     var g = build(rows);
     state.nodes = g.nodes; state.edges = g.edges;
+    updateLegend(g.nodes);
     if(state.net){ state.net.destroy(); state.net=null; }
     var edgeOpts = {
       arrows:{to:{enabled:true,scaleFactor:0.7}},
@@ -301,6 +344,7 @@
   tab("graph");
   fetch("/api/config").then(function(r){return r.json();}).then(function(c){
     if(c.auto){
+      state.serverCfg = c;
       $("c-host").value=c.host; $("c-port").value=c.port;
       $("c-db").value=c.database; $("c-user").value=c.user;
       $("c-pw").value=""; connect(true);
