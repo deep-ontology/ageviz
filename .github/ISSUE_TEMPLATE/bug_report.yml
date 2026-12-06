@@ -23,7 +23,7 @@ body:
     attributes:
       label: Environment
       options:
-        - Docker image (ghcr.io/deep-ontology/ageviz)
+        - Docker image (ghcr.io/elfayoumi/ageviz)
         - Local run (python app.py)
         - Other
     validations:
