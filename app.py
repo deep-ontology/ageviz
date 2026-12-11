@@ -251,7 +251,9 @@ class Handler(BaseHTTPRequestHandler):
                                 "server_version": self._server_version(conn)}, extra=extra)
 
     def _graphs(self):
-        _, sess, _ = self._session()
+        _, sess, _ = self._session(create=False)
+        if not sess or not sess.conn:
+            return self._send(401, {"error": "not connected"})
         graphs = [r[0] for r in self._fetch_all(sess.conn, "SELECT name FROM ag_catalog.ag_graph")]
         return self._send(200, {"graphs": graphs, "graph": sess.cfg.get("graph", "")})
 
