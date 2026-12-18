@@ -78,3 +78,24 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  # Deploy the released image to the k8s cluster. Runs only for real tag pushes
+  # (workflow_dispatch has no published artifact) and only after the image job
+  # succeeded. Requires the self-hosted runner registered on .248 with label
+  # ageviz-deploy (inside the tailnet — hosted runners cannot reach kubeadm).
+  deploy:
+    needs: image
+    if: github.event_name == 'push'
+    runs-on: [self-hosted, ageviz-deploy]
+    steps:
+      - name: Set image to the released tag
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          kubectl -n default set image deploy/ageviz ageviz=ghcr.io/deep-ontology/ageviz:${TAG}
+      - name: Wait for rollout (gate)
+        run: kubectl -n default rollout status deploy/ageviz --timeout=180s
+      - name: Rollback if the rollout failed
+        if: failure()
+        run: kubectl -n default rollout undo deploy/ageviz || true
+      - name: Show deployed image
+        run: kubectl -n default get deploy ageviz -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'

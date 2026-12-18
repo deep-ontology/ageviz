@@ -1,0 +1,71 @@
+name: Auto tag on merge to main
+
+# Runs on every push to main (a merged PR lands as a push event).
+# Base-100 versioning (Ibrahim 2026-12-18): each run bumps the patch value;
+# patch 100 rolls into minor; minor 100 rolls into major:
+#   v1.0.98, v1.0.99, v1.1.0, ... v1.99.99, v2.0.0, ...
+# Only vX.Y.Z tags are considered; other tags are ignored.
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # full history so all tags are visible
+
+      - name: Compute next tag
+        id: next
+        run: |
+          LATEST=$(git tag --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)
+          if [ -z "$LATEST" ]; then
+            NEXT="v1.0.0"
+          else
+            MAJOR=${LATEST#v}
+            MAJOR=${MAJOR%%.*}
+            REST=${LATEST#v*.}
+            MINOR=${REST%%.*}
+            PATCH=${REST#*.}
+            if [ "$PATCH" -ge 100 ]; then
+              echo "::error::patch value $PATCH already >= 100; version scheme violated"
+              exit 1
+            fi
+            if [ "$PATCH" -eq 99 ]; then
+              PATCH=0
+              if [ "$MINOR" -eq 99 ]; then
+                MINOR=0
+                MAJOR=$((MAJOR + 1))
+              else
+                MINOR=$((MINOR + 1))
+              fi
+            else
+              PATCH=$((PATCH + 1))
+            fi
+            NEXT="v${MAJOR}.${MINOR}.${PATCH}"
+            # Safety: never overwrite an existing tag (e.g. from a manual run)
+            if git rev-parse -q --verify "refs/tags/$NEXT" >/dev/null; then
+              echo "::error::tag $NEXT already exists; not overwriting"
+              exit 1
+            fi
+          fi
+          echo "Next tag: $NEXT (latest: ${LATEST:-none})"
+          echo "tag=$NEXT" >> "$GITHUB_OUTPUT"
+
+      - name: Create and push tag
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "${{ steps.next.outputs.tag }}" -m "auto: ${{ github.event.head_commit.message }}" "${{ github.sha }}"
+          git push origin "${{ steps.next.outputs.tag }}"
