@@ -23,6 +23,12 @@
   .conn .field{display:flex;flex-direction:column;gap:2px}
   .conn .field>b{font-size:9.5px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
   #s-conn.ok{color:var(--green);font-weight:600}
+  #s-conn.err{color:#ff6b5e;font-weight:600}
+  #s-conn.warn{color:#e0b848;font-weight:600}
+  #s-conn.busy{color:var(--muted)}
+  #s-conn::before{content:"● "}
+  #status .err{color:#ff6b5e}
+  #status .warn{color:#e0b848}
   #legend .sw{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:5px;vertical-align:middle}
   .conn input#c-port{width:62px}
   .conn input#c-db{width:120px}
@@ -138,8 +144,10 @@
   };
 
   function status(text, cls){ var e=$("s-conn"); e.textContent=text; e.className=cls||""; }
-  function fail(msg){ $("s-err").textContent = msg ? ("⚠ " + msg) : ""; status(msg? "error":"connected", msg? "err":""); }
-  function clearErr(){ $("s-err").textContent = ""; }
+  function setErr(msg, cls){ var e=$("s-err"); e.textContent = msg ? ("⚠ " + msg) : ""; e.className = cls || ""; }
+  function clearErr(){ setErr("", ""); }
+  function connFail(msg){ setErr(msg, "err"); status("connection failed — " + msg, "err"); }
+  function queryFail(msg){ setErr(msg, "warn"); }  // query failed but the connection is alive: keep it green
 
   function post(path, body){
     return fetch(path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body||{})})
@@ -151,7 +159,7 @@
     var cfg = {host:$("c-host").value.trim(), port:+$("c-port").value||5432,
                database:$("c-db").value.trim(), user:$("c-user").value.trim(),
                password:$("c-pw").value, graph:$("c-graph").value, use_server:!!useServer};
-    status("connecting…");
+    status("connecting…", "busy");
     post("/api/connect", cfg).then(function(j){
       state.connected = true;
       state.graph = j.graph || "";
@@ -171,9 +179,9 @@
              "  \u00b7  graph " + (j.graph || "\u2014") +
              "  \u00b7  " + (j.graphs||[]).length + " graphs" +
              (mv.age ? ("  \u00b7  AGE " + mv.age) : ""), "ok");
-      $("s-err").textContent="";
+      setErr("", "");
       run();
-    }).catch(function(e){ fail(e.message); });
+    }).catch(function(e){ connFail(e.message); });
   }
 
   function run(){
@@ -186,7 +194,7 @@
         $("s-time").textContent = " · " + j.ms + " ms";
         $("hint").textContent = j.sql ? j.sql.slice(0,90) : "";
         render(j.rows||[], j.columns||[]);
-      }).catch(function(e){ fail(e.message); $("hint").textContent=""; });
+      }).catch(function(e){ queryFail(e.message); $("hint").textContent=""; });
   }
 
   var PALETTE=["#e05c48","#e0b848","#aee048","#52e048","#48e099","#48cce0","#4870e0","#7b48e0","#d648e0","#e0488f"];
