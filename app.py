@@ -76,6 +76,79 @@ def split_top_level(text, sep=","):
     return parts
 
 
+SIMPLE_EXPR = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
+
+
+def substitute_aliases(text, alias_map):
+    """Replace whole-word identifiers named in alias_map with their source
+    expression.  Quoted strings ('...', "...") and escaped identifiers
+    (`...`) are left untouched; complex expressions are parenthesized so a
+    multi-word replacement cannot swallow surrounding ORDER BY tokens."""
+    if not alias_map:
+        return text
+    out, i, quote = [], 0, None
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            out.append(ch)
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in "'\"`":
+            quote = ch
+            out.append(ch)
+            i += 1
+            continue
+        m = re.match(r"[A-Za-z_][A-Za-z0-9_]*", text[i:])
+        if m:
+            word = m.group(0)
+            if word in alias_map:
+                expr = alias_map[word]
+                out.append(expr if SIMPLE_EXPR.match(expr) else "(" + expr + ")")
+            else:
+                out.append(word)
+            i += len(word)
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def parse_return(cypher):
+    """Split the final RETURN clause into its projection and trailing clauses.
+
+    Returns (column_names, alias->source-expression map, tail segments) where
+    the tail alternates keyword ('ORDER BY' / 'SKIP' / 'LIMIT') and text.
+    """
+    stripped = cypher.strip().rstrip(";")
+    matches = [m for m in re.finditer(r"\bRETURN\b", stripped, re.I)]
+    if not matches:
+        raise ValueError("query has no RETURN clause")
+    clause = stripped[matches[-1].end():]
+    pieces = re.split(r"\b(ORDER\s+BY|SKIP|LIMIT)\b", clause, flags=re.I)
+    projection = pieces[0]
+    tail = pieces[1:]
+    items = [i for i in split_top_level(projection) if i]
+    if not items:
+        raise ValueError("empty RETURN clause")
+    names = []
+    alias_map = {}
+    for i, item in enumerate(items, 1):
+        m = re.search(r"\bAS\s+([A-Za-z_][A-Za-z0-9_]*)\s*$", item, re.I)
+        if m:
+            name = m.group(1)
+            expr = item[:m.start()].strip()
+            if expr:
+                alias_map.setdefault(name, expr)
+            names.append(name)
+        elif re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", item):
+            names.append(item)
+        else:
+            names.append(f"col{i}")
+    return names, alias_map, tail, stripped
+
+
 def return_columns(cypher):
     """Count the RETURN projection so we can generate positional agtype columns.
 
@@ -83,26 +156,29 @@ def return_columns(cypher):
     only arity matters.  We therefore split the final RETURN clause on top-level
     commas and derive a friendly name per item.
     """
-    stripped = cypher.strip().rstrip(";")
-    matches = [m for m in re.finditer(r"\bRETURN\b", stripped, re.I)]
-    if not matches:
-        raise ValueError("query has no RETURN clause")
-    clause = stripped[matches[-1].end():]
-    # stop at ORDER BY / SKIP / LIMIT
-    clause = re.split(r"\b(ORDER\s+BY|SKIP|LIMIT)\b", clause, flags=re.I)[0]
-    items = [i for i in split_top_level(clause) if i]
-    if not items:
-        raise ValueError("empty RETURN clause")
-    names = []
-    for i, item in enumerate(items, 1):
-        m = re.search(r"\bAS\s+([A-Za-z_][A-Za-z0-9_]*)\s*$", item, re.I)
-        if m:
-            names.append(m.group(1))
-        elif re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", item):
-            names.append(item)
-        else:
-            names.append(f"col{i}")
+    names, _, _, _ = parse_return(cypher)
     return names
+
+
+def build_query(cypher):
+    """Return (column_names, cypher_text) ready for the cypher() wrapper.
+
+    AGE resolves ORDER BY names only as variables in scope — never against the
+    RETURN projection — so `RETURN count(x) AS cnt ORDER BY cnt` fails with
+    'could not find rte for cnt' (apache/age #801, #2388; still broken in
+    1.7.0).  We rewrite each alias reference in ORDER BY back to its source
+    expression, which AGE accepts.
+    """
+    names, alias_map, tail, stripped = parse_return(cypher)
+    head_len = len(stripped) - sum(len(seg) for seg in tail)
+    out = []
+    in_order_by = False
+    for seg in tail:
+        if in_order_by:
+            seg = substitute_aliases(seg, alias_map)
+        out.append(seg)
+        in_order_by = bool(re.fullmatch(r"ORDER\s+BY", seg, re.I))
+    return names, stripped[:head_len] + "".join(out)
 
 
 def connect_db(cfg):
@@ -288,9 +364,9 @@ class Handler(BaseHTTPRequestHandler):
                 sql = text.rstrip(";")
                 names = None
             else:
-                names = return_columns(text)
+                names, cypher_text = build_query(text)
                 cols = ", ".join(f"{n} agtype" for n in names)
-                sql = f"SELECT * FROM cypher('{graph}', $${text}$$) AS ({cols})"
+                sql = f"SELECT * FROM cypher('{graph}', $${cypher_text}$$) AS ({cols})"
             cur = sess.conn.cursor()
             cur.execute(sql)
             desc = [d[0] for d in cur.description] if cur.description else []
