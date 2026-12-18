@@ -4,6 +4,13 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    # Auto-tag (GITHUB_TOKEN) cannot trigger push events, so it chains here
+    # explicitly with publish=true (workflow_dispatch IS allowed to trigger runs).
+    inputs:
+      publish:
+        description: "Build AND push the image (auto-tag sets true)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -71,7 +78,7 @@ jobs:
         with:
           context: .
           platforms: linux/amd64,linux/arm64
-          push: ${{ github.event_name == 'push' }}
+          push: ${{ github.event_name == 'push' || inputs.publish == true }}
           load: ${{ github.event_name != 'push' }}
           build-args: AGEVIZ_VERSION=${{ steps.ver.outputs.version }}
           tags: ${{ steps.meta.outputs.tags }}
@@ -85,7 +92,7 @@ jobs:
   # ageviz-deploy (inside the tailnet — hosted runners cannot reach kubeadm).
   deploy:
     needs: image
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' || inputs.publish == true
     runs-on: [self-hosted, ageviz-deploy]
     steps:
       - name: Set image to the released tag

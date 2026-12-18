@@ -69,3 +69,9 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -a "${{ steps.next.outputs.tag }}" -m "auto: ${{ github.event.head_commit.message }}" "${{ github.sha }}"
           git push origin "${{ steps.next.outputs.tag }}"
+      - name: Chain the release (GITHUB_TOKEN tag pushes do not trigger workflows)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "${{ steps.next.outputs.tag }}" -f publish=true
+          echo "release dispatched for ${{ steps.next.outputs.tag }}"
