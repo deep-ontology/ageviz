@@ -23,6 +23,12 @@
   .conn .field{display:flex;flex-direction:column;gap:2px}
   .conn .field>b{font-size:9.5px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
   #s-conn.ok{color:var(--green);font-weight:600}
+  #s-conn.err{color:#ff6b5e;font-weight:600}
+  #s-conn.warn{color:#e0b848;font-weight:600}
+  #s-conn.busy{color:var(--muted)}
+  #s-conn::before{content:"● "}
+  #status .err{color:#ff6b5e}
+  #status .warn{color:#e0b848}
   #legend .sw{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:5px;vertical-align:middle}
   .conn input#c-port{width:62px}
   .conn input#c-db{width:120px}
@@ -187,8 +193,10 @@ function rO(g,t,A,e){if("a"===A&&!e)throw new TypeError("Private accessor was de
   };
 
   function status(text, cls){ var e=$("s-conn"); e.textContent=text; e.className=cls||""; }
-  function fail(msg){ $("s-err").textContent = msg ? ("⚠ " + msg) : ""; status(msg? "error":"connected", msg? "err":""); }
-  function clearErr(){ $("s-err").textContent = ""; }
+  function setErr(msg, cls){ var e=$("s-err"); e.textContent = msg ? ("⚠ " + msg) : ""; e.className = cls || ""; }
+  function clearErr(){ setErr("", ""); }
+  function connFail(msg){ setErr(msg, "err"); status("connection failed — " + msg, "err"); }
+  function queryFail(msg){ setErr(msg, "warn"); }  // query failed but the connection is alive: keep it green
 
   function post(path, body){
     return fetch(path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body||{})})
@@ -200,7 +208,7 @@ function rO(g,t,A,e){if("a"===A&&!e)throw new TypeError("Private accessor was de
     var cfg = {host:$("c-host").value.trim(), port:+$("c-port").value||5432,
                database:$("c-db").value.trim(), user:$("c-user").value.trim(),
                password:$("c-pw").value, graph:$("c-graph").value, use_server:!!useServer};
-    status("connecting…");
+    status("connecting…", "busy");
     post("/api/connect", cfg).then(function(j){
       state.connected = true;
       state.graph = j.graph || "";
@@ -220,9 +228,9 @@ function rO(g,t,A,e){if("a"===A&&!e)throw new TypeError("Private accessor was de
              "  \u00b7  graph " + (j.graph || "\u2014") +
              "  \u00b7  " + (j.graphs||[]).length + " graphs" +
              (mv.age ? ("  \u00b7  AGE " + mv.age) : ""), "ok");
-      $("s-err").textContent="";
+      setErr("", "");
       run();
-    }).catch(function(e){ fail(e.message); });
+    }).catch(function(e){ connFail(e.message); });
   }
 
   function run(){
@@ -235,13 +243,30 @@ function rO(g,t,A,e){if("a"===A&&!e)throw new TypeError("Private accessor was de
         $("s-time").textContent = " · " + j.ms + " ms";
         $("hint").textContent = j.sql ? j.sql.slice(0,90) : "";
         render(j.rows||[], j.columns||[]);
-      }).catch(function(e){ fail(e.message); $("hint").textContent=""; });
+      }).catch(function(e){ queryFail(e.message); $("hint").textContent=""; });
   }
 
-  var PALETTE=["#e05c48","#e0b848","#aee048","#52e048","#48e099","#48cce0","#4870e0","#7b48e0","#d648e0","#e0488f"];
+  // Node fill palette.  Every fill must have >= 4.5:1 WCAG contrast with the
+  // label colour chosen for it (dark text on light fills, light text on dark
+  // fills) — tests/test_label_contrast.py enforces this.
+  var PALETTE=["#e05c48","#e0b848","#aee048","#52e048","#48e099","#48cce0","#2f55d4","#8a34c9","#d648e0","#e0488f"];
+  var TEXT_DARK="#0b1119", TEXT_LIGHT="#dfe9f5";
+  // WCAG 2.1 relative luminance of an #rrggbb fill.
+  function relLum(hex){
+    var s=0, w=[0.2126,0.7152,0.0722];
+    for(var i=0;i<3;i++){
+      var c=parseInt(hex.slice(1+i*2,3+i*2),16)/255;
+      c = c<=0.03928 ? c/12.92 : Math.pow((c+0.055)/1.055,2.4);
+      s += w[i]*c;
+    }
+    return s;
+  }
+  // 0.19 is the luminance where contrast to TEXT_DARK overtakes contrast to
+  // TEXT_LIGHT; stays well clear of the dead zone where neither passes 4.5:1.
+  function textColorFor(fill){ return relLum(fill)>=0.19 ? TEXT_DARK : TEXT_LIGHT; }
   var labelColor={};
   function colorOf(l){
-    if(labelColor[l]) return {shape:"ellipse", color:labelColor[l], size:14};
+    if(labelColor[l]) return {shape:"ellipse", color:labelColor[l], size:14, text:textColorFor(labelColor[l])};
     var h=0; for(var i=0;i<l.length;i++){ h=(h*131+l.charCodeAt(i))>>>0; }
     var used={}; for(var k in labelColor){ used[labelColor[k]]=1; }
     var c=h%PALETTE.length;
@@ -249,7 +274,7 @@ function rO(g,t,A,e){if("a"===A&&!e)throw new TypeError("Private accessor was de
       while(used[PALETTE[c]]){ c=(c+1)%PALETTE.length; }
     }
     labelColor[l]=PALETTE[c];
-    return {shape:"ellipse", color:PALETTE[c], size:14};
+    return {shape:"ellipse", color:PALETTE[c], size:14, text:textColorFor(PALETTE[c])};
   }
   var KEY_PROPS=["name","title","label","handle","summary","question","problem","claim","symptom",
                  "description","text","content","value","entity","topic","key","source","url","path","file"];
@@ -281,6 +306,7 @@ function rO(g,t,A,e){if("a"===A&&!e)throw new TypeError("Private accessor was de
           var st = LABEL_STYLE[cell.label] || colorOf(cell.label);
           nodes[cell.id] = {id:cell.id, label:keyOf(cell.label,props,cell.id), shape:st.shape,
             size:st.size, color:{background:st.color,border:"#0b1119"},
+            font:{color:textColorFor(st.color)},
             title:cell.label+"\n"+JSON.stringify(props,null,1).slice(0,300),
             properties:props, nlabel:cell.label};
         }

@@ -201,6 +201,51 @@ class Session:
         self.cfg = None
         self.lock = threading.Lock()
 
+    def ensure_conn(self):
+        """Return a live connection, reconnecting from the stored config if dead.
+
+        The remote DB is usually reached through an SSH port-forward that can
+        die independently of this app (tunnel restart, network blip, PG
+        restart).  A cached psycopg connection in that state is unusable, so
+        treat it as disposable: drop it and reconnect from sess.cfg.
+        """
+        if self.conn is not None and getattr(self.conn, "closed", 0):
+            self.close()
+        if self.conn is not None:
+            return self.conn
+        if not self.cfg:
+            return None
+        self.conn = connect_db(self.cfg)
+        return self.conn
+
+    def close(self):
+        if self.conn is not None:
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+            self.conn = None
+
+
+def _retry_operational(sess, fn):
+    """Run fn(conn); on a mid-flight connection death retry once on a fresh one.
+
+    Covers the dropped-tunnel case where ensure_conn() saw a healthy socket
+    that then went away (psycopg2.OperationalError).  Any non-connection error
+    (bad SQL, missing graph, ...) propagates unchanged.
+    """
+    conn = sess.ensure_conn()
+    if conn is None:
+        return None
+    try:
+        return fn(conn)
+    except psycopg2.OperationalError:
+        sess.close()
+        conn = sess.ensure_conn()
+        if conn is None:
+            raise
+        return fn(conn)
+
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -285,8 +330,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._query(self._body())
             if path == "/api/disconnect":
                 sid, sess, _ = self._session(create=False)
-                if sess and sess.conn:
-                    sess.conn.close()
+                if sess:
+                    sess.close()
                 with LOCK:
                     SESSIONS.pop(sid, None)
                 return self._send(200, {"ok": True})
@@ -313,11 +358,7 @@ class Handler(BaseHTTPRequestHandler):
         conn = connect_db(cfg)
         sid, sess, new = self._session()
         with sess.lock:
-            if sess.conn:
-                try:
-                    sess.conn.close()
-                except Exception:
-                    pass
+            sess.close()
             sess.conn, sess.cfg = conn, cfg
         graphs = [r[0] for r in self._fetch_all(conn, "SELECT name FROM ag_catalog.ag_graph")]
         graph = cfg["graph"] if cfg["graph"] in graphs else (graphs[0] if graphs else "")
@@ -327,8 +368,16 @@ class Handler(BaseHTTPRequestHandler):
                                 "server_version": self._server_version(conn)}, extra=extra)
 
     def _graphs(self):
-        _, sess, _ = self._session()
-        graphs = [r[0] for r in self._fetch_all(sess.conn, "SELECT name FROM ag_catalog.ag_graph")]
+        _, sess, _ = self._session(create=False)
+        if not sess:
+            return self._send(401, {"error": "not connected"})
+
+        def fn(conn):
+            return [r[0] for r in self._fetch_all(conn, "SELECT name FROM ag_catalog.ag_graph")]
+
+        graphs = _retry_operational(sess, fn)
+        if graphs is None:
+            return self._send(401, {"error": "not connected"})
         return self._send(200, {"graphs": graphs, "graph": sess.cfg.get("graph", "")})
 
     def _server_version(self, conn):
@@ -349,28 +398,34 @@ class Handler(BaseHTTPRequestHandler):
 
     def _query(self, body):
         _, sess, _ = self._session()
-        if not sess or not sess.conn:
+        if not sess or not sess.cfg:
             return self._send(401, {"error": "not connected"})
         mode = body.get("mode") or "cypher"
         text = (body.get("query") or "").strip()
-        graph = (body.get("graph") or sess.cfg.get("graph") or "").strip()
+        graph = (body.get("graph") or (sess.cfg or {}).get("graph") or "").strip()
         if not text:
             raise ValueError("empty query")
         if graph and not IDENT.match(graph):
             raise ValueError("invalid graph name")
         t0 = time.time()
-        with sess.lock:
-            if mode == "sql":
-                sql = text.rstrip(";")
-                names = None
-            else:
-                names, cypher_text = build_query(text)
-                cols = ", ".join(f"{n} agtype" for n in names)
-                sql = f"SELECT * FROM cypher('{graph}', $${cypher_text}$$) AS ({cols})"
-            cur = sess.conn.cursor()
+        if mode == "sql":
+            sql = text.rstrip(";")
+        else:
+            names, cypher_text = build_query(text)
+            cols = ", ".join(f"{n} agtype" for n in names)
+            sql = f"SELECT * FROM cypher('{graph}', $${cypher_text}$$) AS ({cols})"
+
+        def fn(conn):
+            cur = conn.cursor()
             cur.execute(sql)
             desc = [d[0] for d in cur.description] if cur.description else []
-            raw = cur.fetchall()
+            return desc, cur.fetchall()
+
+        with sess.lock:
+            out = _retry_operational(sess, fn)
+        if out is None:
+            return self._send(401, {"error": "not connected"})
+        desc, raw = out
         rows = [{desc[i]: parse_agtype(v) for i, v in enumerate(r)} for r in raw]
         return self._send(200, {"columns": desc, "rows": rows, "rowCount": len(rows),
                                 "ms": int((time.time() - t0) * 1000), "sql": sql})
