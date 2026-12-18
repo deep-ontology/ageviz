@@ -106,3 +106,23 @@ jobs:
         run: kubectl -n default rollout undo deploy/ageviz || true
       - name: Show deployed image
         run: kubectl -n default get deploy ageviz -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+
+  # Create the GitHub Release object (the Releases page) for the tag.
+  release:
+    needs: image
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - name: Create release for the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "AGEViz v$TAG" \
+            --notes "Container: ghcr.io/deep-ontology/ageviz:$TAG (and ${{ github.ref_name }}). Deployed to the cluster by the deploy job." \
+            --verify-tag
