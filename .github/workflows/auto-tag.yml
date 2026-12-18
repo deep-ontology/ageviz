@@ -11,7 +11,8 @@ on:
     branches: [main]
 
 permissions:
-  contents: write
+  contents: write   # create and push the tag
+  actions: write    # dispatch release.yml (workflow-dispatch API)
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
