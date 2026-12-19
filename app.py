@@ -14,6 +14,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.cookies import SimpleCookie
 from urllib.parse import urlparse
+import urllib.request
 
 import psycopg2
 
@@ -46,6 +47,79 @@ SERVER_CONN = {
 AUTO_CONNECT = bool(SERVER_CONN["host"] and SERVER_CONN["user"])
 APP_VERSION = os.environ.get("AGEVIZ_VERSION", "dev")
 STARTED_AT = time.time()
+
+
+# --- vision colour advisor (DAT-626) ----------------------------------------
+# Server-configured OpenAI-compatible endpoint; the feature is hidden until
+# both URL and model are set (the key is optional — local servers often
+# don't need one).  This is pure presentation advice: the luminance-based
+# default label colouring never depends on it.
+def vision_cfg():
+    return {
+        "url": os.environ.get("AGEVIZ_VISION_URL", "").rstrip("/"),
+        "key": os.environ.get("AGEVIZ_VISION_KEY", ""),
+        "model": os.environ.get("AGEVIZ_VISION_MODEL", ""),
+    }
+
+
+def vision_available():
+    cfg = vision_cfg()
+    return bool(cfg["url"] and cfg["model"])
+
+
+MAX_ADVICE_LABELS = 64
+HEX6 = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+def normalise_hex(value):
+    """Return the value as a usable #rrggbb colour, else None."""
+    s = str(value or "").strip().lower()
+    if not HEX6.fullmatch(s):
+        return None
+    r, g, b = (int(s[i:i + 2], 16) for i in (1, 3, 5))
+    if r == g == b == 0 or r == g == b == 255:  # pure black/white are useless fills
+        return None
+    return s
+
+
+def _parse_vision_json(content):
+    """Pull the first JSON object out of a model reply (handles ``` fences)."""
+    s = re.sub(r"```(?:json)?", "", str(content or ""))
+    start, end = s.find("{"), s.rfind("}")
+    if start < 0 or end <= start:
+        raise ValueError("no JSON object in vision reply")
+    return json.loads(s[start:end + 1])
+
+
+def _vision_chat(messages, timeout=30):
+    """POST an OpenAI-compatible /chat/completions request, return the parsed body."""
+    cfg = vision_cfg()
+    req = urllib.request.Request(
+        cfg["url"] + "/chat/completions",
+        data=json.dumps({"model": cfg["model"], "messages": messages,
+                         "temperature": 0.2}).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    if cfg["key"]:
+        req.add_header("Authorization", "Bearer " + cfg["key"])
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", "replace"))
+
+
+def _colour_prompt(labels):
+    listing = "\n".join(f"- {l['label']!r}: {l.get('count', '?')} nodes, currently {l.get('current') or 'auto'}"
+                        for l in labels)
+    return (
+        "You are a data-visualisation colour consultant for a dark-themed graph viewer "
+        "(canvas background #0f1620, node label text is dark #0b1119 on light fills and "
+        "light #dfe9f5 on dark fills).\n"
+        "The graph currently shows these node labels:\n" + listing + "\n"
+        "Assign each label a distinct, easily tellable-apart fill colour as #rrggbb. "
+        "Rules: keep at least 4.5:1 WCAG contrast with the chosen label text colour; "
+        "spread hues around the wheel; avoid pure black/white and colours too close to the "
+        "background; give the highest-count labels the most comfortable colours.\n"
+        'Reply with ONLY this JSON: {"colors": {"<label>": "#rrggbb", ...}}'
+    )
 
 
 def parse_agtype(value):
@@ -472,7 +546,13 @@ class Handler(BaseHTTPRequestHandler):
                 "graph": SERVER_CONN["graph"] if AUTO_CONNECT else "",
             })
         if path == "/api/meta":
-            return self._send(200, {"version": APP_VERSION, "caps": caps.caps_payload()})
+            cfg = vision_cfg()
+            return self._send(200, {
+                "version": APP_VERSION,
+                "caps": caps.caps_payload(),
+                "vision": {"available": vision_available(),
+                           "model": cfg["model"] if vision_available() else None},
+            })
         if path == "/api/health":
             return self._send(200, {"ok": True, "sessions": len(SESSIONS)})
         if path == "/version":
@@ -493,6 +573,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._graphs()
             if path == "/api/query":
                 return self._query(self._body())
+            if path == "/api/colour-advice":
+                return self._colour_advice(self._body())
             if path == "/api/logout":
                 return self._logout()
             if path == "/api/disconnect":
@@ -671,6 +753,52 @@ class Handler(BaseHTTPRequestHandler):
         if row_limit is not None:
             resp["rowLimit"] = row_limit
         return self._send(200, resp)
+
+    def _colour_advice(self, body):
+        """DAT-626: suggest per-label colours via the configured vision model."""
+        if not vision_available():
+            return self._send(503, {
+                "error": "colour advisor is not configured "
+                         "(set AGEVIZ_VISION_URL and AGEVIZ_VISION_MODEL)",
+                "available": False})
+        raw_labels = body.get("labels")
+        if not isinstance(raw_labels, list) or not raw_labels:
+            raise ValueError("labels must be a non-empty list")
+        labels = []
+        for item in raw_labels[:MAX_ADVICE_LABELS]:
+            if not isinstance(item, dict):
+                continue
+            label = str(item.get("label") or "").strip()
+            if not label or len(label) > 120:
+                continue
+            labels.append({"label": label,
+                           "count": max(0, int(item.get("count") or 0)),
+                           "current": normalise_hex(item.get("current"))})
+        if not labels:
+            raise ValueError("no usable labels in request")
+
+        known = {l["label"] for l in labels}
+        try:
+            data = _vision_chat([{"role": "system", "content": _colour_prompt(labels)},
+                                 {"role": "user", "content": "Suggest the colours."}])
+        except Exception as e:
+            return self._send(502, {"error": f"vision endpoint failed: {e}"})
+        try:
+            content = data["choices"][0]["message"]["content"]
+            colors = _parse_vision_json(content).get("colors") or {}
+        except (KeyError, IndexError, ValueError, json.JSONDecodeError) as e:
+            return self._send(502, {"error": f"vision reply was not usable: {e}"})
+
+        out = {}
+        for label, colour in colors.items():
+            if label in known:
+                c = normalise_hex(colour)
+                if c:
+                    out[label] = c
+        if not out:
+            return self._send(502, {"error": "vision reply contained no valid colours"})
+        return self._send(200, {"ok": True, "colors": out,
+                                "model": vision_cfg()["model"]})
 
 
 def main():

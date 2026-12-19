@@ -73,6 +73,8 @@ docker run -p 8000:8000 \
 | `AGEV_HOST` / `AGEV_PORT` | default database host/port |
 | `AGEV_DB` / `AGEV_USER` / `AGEV_PASSWORD` | default credentials |
 | `AGEV_GRAPH` | default graph |
+| `AGEV_VISION_URL` / `AGEV_VISION_KEY` / `AGEV_VISION_MODEL` | OpenAI-compatible endpoint powering the "Improve colours" advisor; the feature is hidden unless URL **and** model are set (key optional) |
+
 | `AGEV_USERS_FILE` | path to the JSON users file (see below); required to log in |
 | `AGEV_SESSION_TTL` | login session lifetime in seconds (default `28800` = 8 h) |
 
@@ -106,8 +108,11 @@ python -c "from argon2 import PasswordHasher; print(PasswordHasher().hash('your-
 ```
 
 Without `AGEV_USERS_FILE` nobody can log in (fails closed).
+>>>>>>> origin/main
 
 When `AGEV_HOST` and `AGEV_USER` are set, the UI auto-connects and the password field can stay empty.
+`GET /api/meta` reports whether the colour advisor is available (`vision.available`) so the UI can hide it.
+The luminance-based default label colouring never depends on the advisor — it works fully offline.
 
 ## Development
 
