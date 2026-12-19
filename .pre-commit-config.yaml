@@ -1,0 +1,19 @@
+# AGEViz pre-commit: ruff lint + format, then the full unit suite.
+# Ibrahim 2026-12-19: nothing gets committed without tests passing.
+# Enable after clone:  pip install pre-commit && pre-commit install
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.8
+    hooks:
+      - id: ruff
+        args: [--fix]
+      - id: ruff-format
+
+  - repo: local
+    hooks:
+      - id: unit-tests
+        name: unit tests (pytest, full suite)
+        entry: scripts/pre_commit_tests.sh
+        language: system
+        pass_filenames: false
+        always_run: true

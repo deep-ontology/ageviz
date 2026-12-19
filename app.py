@@ -5,16 +5,17 @@ Single-file backend: session-backed connections, auto-wraps plain Cypher so the
 user never writes the SELECT ... FROM cypher(...) AS (...) boilerplate, parses
 agtype into JSON, and serves a self-contained frontend (no CDN, no build step).
 """
+
 import json
 import os
 import re
 import secrets
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from http.cookies import SimpleCookie
-from urllib.parse import unquote, urlparse
 import urllib.request
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote, urlparse
 
 import psycopg2
 
@@ -26,11 +27,11 @@ LOCK = threading.Lock()
 IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 # --- login / session auth (DAT-622) -----------------------------------------
-AUTH_SESSIONS = {}   # auth sid -> {"user": str, "expires": unix ts}
-LOGIN_FAILS = {}     # lowercase username -> {"fails": n, "locked_until": ts}
-SESSION_COOKIE = "agev_sid"    # DB-connection session cookie (pre-existing)
-AUTH_COOKIE = "agev_auth"      # login session cookie (HttpOnly, server-side)
-USERS_FILE = os.environ.get("AGEV_USERS_FILE", "")   # path to JSON users file (a secret)
+AUTH_SESSIONS = {}  # auth sid -> {"user": str, "expires": unix ts}
+LOGIN_FAILS = {}  # lowercase username -> {"fails": n, "locked_until": ts}
+SESSION_COOKIE = "agev_sid"  # DB-connection session cookie (pre-existing)
+AUTH_COOKIE = "agev_auth"  # login session cookie (HttpOnly, server-side)
+USERS_FILE = os.environ.get("AGEV_USERS_FILE", "")  # path to JSON users file (a secret)
 
 # Ibrahim 2026-12-19: auth is optional. Default = enabled iff AGEV_USERS_FILE
 # is set (back-compat with the fail-closed login). Set AGEV_AUTH_ENABLED=0
@@ -44,8 +45,8 @@ else:
     AUTH_ENABLED = bool(USERS_FILE)
 SESSION_TTL = int(os.environ.get("AGEV_SESSION_TTL", "28800"))  # 8h
 LOGIN_MAX_FAILS = 5
-LOGIN_BACKOFF_BASE = 30   # seconds; first lockout window, doubles per extra failure
-LOGIN_BACKOFF_CAP = 900   # seconds
+LOGIN_BACKOFF_BASE = 30  # seconds; first lockout window, doubles per extra failure
+LOGIN_BACKOFF_CAP = 900  # seconds
 
 SERVER_CONN = {
     "host": os.environ.get("AGEV_HOST", ""),
@@ -72,7 +73,7 @@ STARTED_AT = time.time()
 # "default" key: {"default": {"<server name>": profile}}.
 VAULT_FILE = os.environ.get("AGEV_VAULT_FILE", "")
 VAULT_KEY = os.environ.get("AGEV_VAULT_KEY", "")
-VAULT_NAME_RE = re.compile(r"^[\w][\w .-]{0,63}$")   # URL-path-safe server name
+VAULT_NAME_RE = re.compile(r"^[\w][\w .-]{0,63}$")  # URL-path-safe server name
 VAULT_FIELDS = ("name", "host", "port", "database", "graph", "user", "notes")
 VAULT_NAMESPACE = "default"
 VAULT_SUB_RE = re.compile(r"^/api/connections/([^/]+)/(test|connect)$")
@@ -81,6 +82,7 @@ VAULT_DEL_RE = re.compile(r"^/api/connections/([^/]+)$")
 
 def _fernet():
     from cryptography.fernet import Fernet
+
     return Fernet(VAULT_KEY.encode("ascii"))
 
 
@@ -201,7 +203,7 @@ def normalise_hex(value):
     s = str(value or "").strip().lower()
     if not HEX6.fullmatch(s):
         return None
-    r, g, b = (int(s[i:i + 2], 16) for i in (1, 3, 5))
+    r, g, b = (int(s[i : i + 2], 16) for i in (1, 3, 5))
     if r == g == b == 0 or r == g == b == 255:  # pure black/white are useless fills
         return None
     return s
@@ -213,7 +215,7 @@ def _parse_vision_json(content):
     start, end = s.find("{"), s.rfind("}")
     if start < 0 or end <= start:
         raise ValueError("no JSON object in vision reply")
-    return json.loads(s[start:end + 1])
+    return json.loads(s[start : end + 1])
 
 
 def _vision_chat(messages, timeout=30):
@@ -221,8 +223,7 @@ def _vision_chat(messages, timeout=30):
     cfg = vision_cfg()
     req = urllib.request.Request(
         cfg["url"] + "/chat/completions",
-        data=json.dumps({"model": cfg["model"], "messages": messages,
-                         "temperature": 0.2}).encode(),
+        data=json.dumps({"model": cfg["model"], "messages": messages, "temperature": 0.2}).encode(),
         headers={"Content-Type": "application/json"},
     )
     if cfg["key"]:
@@ -232,8 +233,10 @@ def _vision_chat(messages, timeout=30):
 
 
 def _colour_prompt(labels):
-    listing = "\n".join(f"- {l['label']!r}: {l.get('count', '?')} nodes, currently {l.get('current') or 'auto'}"
-                        for l in labels)
+    listing = "\n".join(
+        f"- {it['label']!r}: {it.get('count', '?')} nodes, currently {it.get('current') or 'auto'}"
+        for it in labels
+    )
     return (
         "You are a data-visualisation colour consultant for a dark-themed graph viewer "
         "(canvas background #0f1620, node label text is dark #0b1119 on light fills and "
@@ -337,7 +340,7 @@ def parse_return(cypher):
     matches = [m for m in re.finditer(r"\bRETURN\b", stripped, re.I)]
     if not matches:
         raise ValueError("query has no RETURN clause")
-    clause = stripped[matches[-1].end():]
+    clause = stripped[matches[-1].end() :]
     pieces = re.split(r"\b(ORDER\s+BY|SKIP|LIMIT)\b", clause, flags=re.I)
     projection = pieces[0]
     tail = pieces[1:]
@@ -350,7 +353,7 @@ def parse_return(cypher):
         m = re.search(r"\bAS\s+([A-Za-z_][A-Za-z0-9_]*)\s*$", item, re.I)
         if m:
             name = m.group(1)
-            expr = item[:m.start()].strip()
+            expr = item[: m.start()].strip()
             if expr:
                 alias_map.setdefault(name, expr)
             names.append(name)
@@ -374,7 +377,7 @@ def return_columns(cypher):
 
 def _split_head(stripped, tail):
     """The part of the query before parse_return's tail segments."""
-    return stripped[:len(stripped) - sum(len(seg) for seg in tail)]
+    return stripped[: len(stripped) - sum(len(seg) for seg in tail)]
 
 
 def _assemble(head, tail, alias_map):
@@ -417,6 +420,7 @@ def capped_cypher(cypher):
 
 # --- login / session auth (DAT-622) -----------------------------------------
 
+
 def _now():
     """Indirection over time.time so tests can drive a fake clock."""
     return time.time()
@@ -434,7 +438,7 @@ def load_users(path):
         data = json.load(f)
     entries = data.get("users") if isinstance(data, dict) else data
     if not isinstance(entries, list):
-        raise ValueError("users file must be a JSON list or {\"users\": [...]}")
+        raise ValueError('users file must be a JSON list or {"users": [...]}')
     users = {}
     for e in entries:
         if not isinstance(e, dict):
@@ -444,8 +448,9 @@ def load_users(path):
         if not name or not h:
             raise ValueError("every user needs username and password_hash")
         if not h.startswith(("$argon2", "$2a$", "$2b$", "$2y$")):
-            raise ValueError(f"user {name!r}: password_hash must be an "
-                             "argon2 or bcrypt hash — never plaintext")
+            raise ValueError(
+                f"user {name!r}: password_hash must be an argon2 or bcrypt hash — never plaintext"
+            )
         users[name] = h
     return users
 
@@ -456,14 +461,15 @@ def _verify_hash(h, password):
         if h.startswith("$argon2"):
             from argon2 import PasswordHasher
             from argon2.exceptions import VerifyMismatchError
+
             try:
                 return bool(PasswordHasher().verify(h, password))
             except VerifyMismatchError:
                 return False
         if h.startswith(("$2a$", "$2b$", "$2y$")):
             import bcrypt
-            return bcrypt.checkpw(
-                password.encode("utf-8"), h.encode("ascii"))
+
+            return bcrypt.checkpw(password.encode("utf-8"), h.encode("ascii"))
     except Exception:
         return False
     return False
@@ -477,9 +483,11 @@ def verify_password(username, password, users):
     """
     h = users.get(username)
     if not h:
-        _verify_hash("$argon2id$v=19$m=65536,t=4,p=1$"
-                     "c2FsdHNhbHRzYWx0c2FsdA$3q2+7wPlaceholderHashValueDoNotMatch",
-                     password)
+        _verify_hash(
+            "$argon2id$v=19$m=65536,t=4,p=1$"
+            "c2FsdHNhbHRzYWx0c2FsdA$3q2+7wPlaceholderHashValueDoNotMatch",
+            password,
+        )
         return False
     return _verify_hash(h, password)
 
@@ -497,8 +505,7 @@ def _record_login_failure(key, now):
     rec["fails"] += 1
     if rec["fails"] >= LOGIN_MAX_FAILS:
         over = rec["fails"] - LOGIN_MAX_FAILS
-        rec["locked_until"] = now + min(
-            LOGIN_BACKOFF_BASE * (2 ** over), LOGIN_BACKOFF_CAP)
+        rec["locked_until"] = now + min(LOGIN_BACKOFF_BASE * (2**over), LOGIN_BACKOFF_CAP)
 
 
 def _clear_login_failures(key):
@@ -507,8 +514,10 @@ def _clear_login_failures(key):
 
 def connect_db(cfg):
     conn = psycopg2.connect(
-        host=cfg["host"], port=int(cfg.get("port") or 5432),
-        dbname=cfg["database"], user=cfg["user"],
+        host=cfg["host"],
+        port=int(cfg.get("port") or 5432),
+        dbname=cfg["database"],
+        user=cfg["user"],
         password=cfg.get("password") or "",
         connect_timeout=12,
     )
@@ -579,10 +588,15 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---------- helpers ----------
     def _send(self, code, body, ctype="application/json", extra=None):
-        raw = body if isinstance(body, bytes) else (
-            json.dumps(body).encode() if ctype == "application/json" else str(body).encode())
+        raw = (
+            body
+            if isinstance(body, bytes)
+            else (json.dumps(body).encode() if ctype == "application/json" else str(body).encode())
+        )
         self.send_response(code)
-        self.send_header("Content-Type", ctype + ("; charset=utf-8" if ctype.startswith("text/") else ""))
+        self.send_header(
+            "Content-Type", ctype + ("; charset=utf-8" if ctype.startswith("text/") else "")
+        )
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
         items = extra.items() if isinstance(extra, dict) else (extra or [])
@@ -667,30 +681,44 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authed():
             return self._send(401, {"error": "unauthorized"})
         if path == "/api/config":
-            return self._send(200, {
-                "auto": AUTO_CONNECT,
-                "host": SERVER_CONN["host"] if AUTO_CONNECT else "",
-                "port": SERVER_CONN["port"],
-                "database": SERVER_CONN["database"] if AUTO_CONNECT else "",
-                "user": SERVER_CONN["user"] if AUTO_CONNECT else "",
-                "graph": SERVER_CONN["graph"] if AUTO_CONNECT else "",
-            })
+            return self._send(
+                200,
+                {
+                    "auto": AUTO_CONNECT,
+                    "host": SERVER_CONN["host"] if AUTO_CONNECT else "",
+                    "port": SERVER_CONN["port"],
+                    "database": SERVER_CONN["database"] if AUTO_CONNECT else "",
+                    "user": SERVER_CONN["user"] if AUTO_CONNECT else "",
+                    "graph": SERVER_CONN["graph"] if AUTO_CONNECT else "",
+                },
+            )
         if path == "/api/meta":
             cfg = vision_cfg()
-            return self._send(200, {
-                "version": APP_VERSION,
-                "caps": caps.caps_payload(),
-                "vision": {"available": vision_available(),
-                           "model": cfg["model"] if vision_available() else None},
-                "auth": AUTH_ENABLED,
-            })
+            return self._send(
+                200,
+                {
+                    "version": APP_VERSION,
+                    "caps": caps.caps_payload(),
+                    "vision": {
+                        "available": vision_available(),
+                        "model": cfg["model"] if vision_available() else None,
+                    },
+                    "auth": AUTH_ENABLED,
+                },
+            )
         if path == "/api/connections":
             return self._connections_list()
         if path == "/api/health":
             return self._send(200, {"ok": True, "sessions": len(SESSIONS)})
         if path == "/version":
-            return self._send(200, {"name": "AGEViz", "version": APP_VERSION,
-                                    "uptime_s": int(time.time() - STARTED_AT)})
+            return self._send(
+                200,
+                {
+                    "name": "AGEViz",
+                    "version": APP_VERSION,
+                    "uptime_s": int(time.time() - STARTED_AT),
+                },
+            )
         return self._send(404, {"error": "not found"})
 
     def do_POST(self):
@@ -756,9 +784,21 @@ class Handler(BaseHTTPRequestHandler):
         graphs = [r[0] for r in self._fetch_all(conn, "SELECT name FROM ag_catalog.ag_graph")]
         graph = cfg["graph"] if cfg["graph"] in graphs else (graphs[0] if graphs else "")
         sess.cfg["graph"] = graph
-        extra = {"Set-Cookie": f"{SESSION_COOKIE}={sid}; Path=/; HttpOnly; SameSite=Lax"} if new else None
-        return self._send(200, {"ok": True, "graphs": graphs, "graph": graph,
-                                "server_version": self._server_version(conn)}, extra=extra)
+        extra = (
+            {"Set-Cookie": f"{SESSION_COOKIE}={sid}; Path=/; HttpOnly; SameSite=Lax"}
+            if new
+            else None
+        )
+        return self._send(
+            200,
+            {
+                "ok": True,
+                "graphs": graphs,
+                "graph": graph,
+                "server_version": self._server_version(conn),
+            },
+            extra=extra,
+        )
 
     def _login(self, body):
         """Verify credentials against the users file, then mint a session.
@@ -777,12 +817,15 @@ class Handler(BaseHTTPRequestHandler):
         now = _now()
         retry = _login_gate(key, now)
         if retry:
-            return self._send(429, {"error": "too many failed logins", "retry_after": retry},
-                              extra={"Retry-After": str(retry)})
+            return self._send(
+                429,
+                {"error": "too many failed logins", "retry_after": retry},
+                extra={"Retry-After": str(retry)},
+            )
         try:
             users = load_users(USERS_FILE) if USERS_FILE else {}
         except Exception:
-            users = {}   # unreadable/malformed users file fails closed
+            users = {}  # unreadable/malformed users file fails closed
         if not verify_password(username, password, users):
             _record_login_failure(key, now)
             return self._send(401, {"error": "invalid username or password"})
@@ -790,8 +833,10 @@ class Handler(BaseHTTPRequestHandler):
         sid = secrets.token_urlsafe(18)
         with LOCK:
             AUTH_SESSIONS[sid] = {"user": username, "expires": _now() + SESSION_TTL}
-        extra = {"Set-Cookie": f"{AUTH_COOKIE}={sid}; Path=/; HttpOnly; "
-                               f"SameSite=Lax; Max-Age={SESSION_TTL}"}
+        extra = {
+            "Set-Cookie": f"{AUTH_COOKIE}={sid}; Path=/; HttpOnly; "
+            f"SameSite=Lax; Max-Age={SESSION_TTL}"
+        }
         return self._send(200, {"ok": True, "user": username}, extra=extra)
 
     def _logout(self):
@@ -805,10 +850,14 @@ class Handler(BaseHTTPRequestHandler):
         if sess:
             sess.close()
         expire = "Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
-        return self._send(200, {"ok": True}, extra=[
-            ("Set-Cookie", f"{AUTH_COOKIE}=; {expire}"),
-            ("Set-Cookie", f"{SESSION_COOKIE}=; {expire}"),
-        ])
+        return self._send(
+            200,
+            {"ok": True},
+            extra=[
+                ("Set-Cookie", f"{AUTH_COOKIE}=; {expire}"),
+                ("Set-Cookie", f"{SESSION_COOKIE}=; {expire}"),
+            ],
+        )
 
     # ---------- saved servers (DAT-623) ----------
     def _connections_list(self):
@@ -823,15 +872,16 @@ class Handler(BaseHTTPRequestHandler):
             out["available"] = False
             out["error"] = f"vault unreadable ({type(e).__name__})"
             return self._send(200, out)
-        out["connections"] = [{k: p.get(k) for k in VAULT_FIELDS}
-                              for p in servers.values()]
+        out["connections"] = [{k: p.get(k) for k in VAULT_FIELDS} for p in servers.values()]
         return self._send(200, out)
 
     def _connection_save(self, body):
         """Create or update a saved profile (POST /api/connections)."""
         if not vault_available():
-            return self._send(503, {"error": "saved servers are disabled "
-                                            "(set AGEV_VAULT_FILE and AGEV_VAULT_KEY)"})
+            return self._send(
+                503,
+                {"error": "saved servers are disabled (set AGEV_VAULT_FILE and AGEV_VAULT_KEY)"},
+            )
         name = str(body.get("name") or "").strip()
         with LOCK:
             data = vault_read()
@@ -839,8 +889,7 @@ class Handler(BaseHTTPRequestHandler):
             prof = _vault_profile(body, servers.get(name))
             servers[prof["name"]] = prof
             vault_write(data)
-        return self._send(200, {"ok": True,
-                                "connection": {k: prof.get(k) for k in VAULT_FIELDS}})
+        return self._send(200, {"ok": True, "connection": {k: prof.get(k) for k in VAULT_FIELDS}})
 
     def _connection_profile(self, name):
         """(profile, decrypted password) for a saved server, else (None, None)."""
@@ -862,10 +911,21 @@ class Handler(BaseHTTPRequestHandler):
             return self._connection_test(dict(prof, password=pw), name=name)
         # one-click connect: hand the config (password included) to the UI for
         # this request only — it is never cached client-side or logged.
-        return self._send(200, {"ok": True, "name": name, "config": {
-            "host": prof["host"], "port": prof["port"],
-            "database": prof["database"], "user": prof["user"],
-            "graph": prof["graph"], "password": pw}})
+        return self._send(
+            200,
+            {
+                "ok": True,
+                "name": name,
+                "config": {
+                    "host": prof["host"],
+                    "port": prof["port"],
+                    "database": prof["database"],
+                    "user": prof["user"],
+                    "graph": prof["graph"],
+                    "password": pw,
+                },
+            },
+        )
 
     def _connection_test(self, cfg, name=None):
         """Real psycopg2 connect + graph listing; always answers {ok: ...}."""
@@ -873,8 +933,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             conn = connect_db(cfg)
             try:
-                graphs = [r[0] for r in
-                          self._fetch_all(conn, "SELECT name FROM ag_catalog.ag_graph")]
+                graphs = [
+                    r[0] for r in self._fetch_all(conn, "SELECT name FROM ag_catalog.ag_graph")
+                ]
                 version = self._server_version(conn)
             finally:
                 conn.close()
@@ -883,9 +944,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"ok": False, "name": name, "error": msg})
         except Exception as e:
             return self._send(200, {"ok": False, "name": name, "error": str(e)})
-        return self._send(200, {"ok": True, "name": name,
-                                "latency_ms": int((time.time() - t0) * 1000),
-                                "graphs": graphs, "server_version": version})
+        return self._send(
+            200,
+            {
+                "ok": True,
+                "name": name,
+                "latency_ms": int((time.time() - t0) * 1000),
+                "graphs": graphs,
+                "server_version": version,
+            },
+        )
 
     def do_DELETE(self):
         path = urlparse(self.path).path
@@ -924,7 +992,9 @@ class Handler(BaseHTTPRequestHandler):
             out["truncated"] = True
             out["totalRows"] = total
             out["rowLimit"] = caps.MAX_ROW_LIMIT
-            out["notice"] = f"showing {len(graphs)} of {total} graphs (server cap {caps.MAX_ROW_LIMIT})"
+            out["notice"] = (
+                f"showing {len(graphs)} of {total} graphs (server cap {caps.MAX_ROW_LIMIT})"
+            )
         return self._send(200, out)
 
     def _server_version(self, conn):
@@ -984,8 +1054,13 @@ class Handler(BaseHTTPRequestHandler):
         cap = row_limit if row_limit is not None else caps.MAX_ROW_LIMIT
         raw, total, truncated = caps.truncate_rows(raw, maximum=cap)
         rows = [{desc[i]: parse_agtype(v) for i, v in enumerate(r)} for r in raw]
-        resp = {"columns": desc, "rows": rows, "rowCount": len(rows),
-                "ms": int((time.time() - t0) * 1000), "sql": sql}
+        resp = {
+            "columns": desc,
+            "rows": rows,
+            "rowCount": len(rows),
+            "ms": int((time.time() - t0) * 1000),
+            "sql": sql,
+        }
         if truncated:
             resp["truncated"] = True
             resp["totalRows"] = total
@@ -997,10 +1072,14 @@ class Handler(BaseHTTPRequestHandler):
     def _colour_advice(self, body):
         """DAT-626: suggest per-label colours via the configured vision model."""
         if not vision_available():
-            return self._send(503, {
-                "error": "colour advisor is not configured "
-                         "(set AGEVIZ_VISION_URL and AGEVIZ_VISION_MODEL)",
-                "available": False})
+            return self._send(
+                503,
+                {
+                    "error": "colour advisor is not configured "
+                    "(set AGEVIZ_VISION_URL and AGEVIZ_VISION_MODEL)",
+                    "available": False,
+                },
+            )
         raw_labels = body.get("labels")
         if not isinstance(raw_labels, list) or not raw_labels:
             raise ValueError("labels must be a non-empty list")
@@ -1011,16 +1090,24 @@ class Handler(BaseHTTPRequestHandler):
             label = str(item.get("label") or "").strip()
             if not label or len(label) > 120:
                 continue
-            labels.append({"label": label,
-                           "count": max(0, int(item.get("count") or 0)),
-                           "current": normalise_hex(item.get("current"))})
+            labels.append(
+                {
+                    "label": label,
+                    "count": max(0, int(item.get("count") or 0)),
+                    "current": normalise_hex(item.get("current")),
+                }
+            )
         if not labels:
             raise ValueError("no usable labels in request")
 
-        known = {l["label"] for l in labels}
+        known = {it["label"] for it in labels}
         try:
-            data = _vision_chat([{"role": "system", "content": _colour_prompt(labels)},
-                                 {"role": "user", "content": "Suggest the colours."}])
+            data = _vision_chat(
+                [
+                    {"role": "system", "content": _colour_prompt(labels)},
+                    {"role": "user", "content": "Suggest the colours."},
+                ]
+            )
         except Exception as e:
             return self._send(502, {"error": f"vision endpoint failed: {e}"})
         try:
@@ -1037,12 +1124,12 @@ class Handler(BaseHTTPRequestHandler):
                     out[label] = c
         if not out:
             return self._send(502, {"error": "vision reply contained no valid colours"})
-        return self._send(200, {"ok": True, "colors": out,
-                                "model": vision_cfg()["model"]})
+        return self._send(200, {"ok": True, "colors": out, "model": vision_cfg()["model"]})
 
 
 def main():
     import signal
+
     port = int(os.environ.get("PORT", "8000"))
     srv = ThreadingHTTPServer(("0.0.0.0", port), Handler)
 
@@ -1053,20 +1140,28 @@ def main():
 
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
-    print(f"AGEViz {APP_VERSION} listening on :{port} (auto-connect={'yes' if AUTO_CONNECT else 'no'})", flush=True)
+    print(
+        f"AGEViz {APP_VERSION} listening on :{port} (auto-connect={'yes' if AUTO_CONNECT else 'no'})",
+        flush=True,
+    )
     if not USERS_FILE:
         print("auth: no AGEV_USERS_FILE set — nobody can log in", flush=True)
     else:
         try:
             print(f"auth: {len(load_users(USERS_FILE))} user(s) from {USERS_FILE}", flush=True)
         except Exception as e:
-            print(f"auth: users file unreadable ({type(e).__name__}) — login fails closed", flush=True)
+            print(
+                f"auth: users file unreadable ({type(e).__name__}) — login fails closed", flush=True
+            )
         if VAULT_FILE or VAULT_KEY:
             if vault_available():
                 print(f"vault: saved servers at {VAULT_FILE} (encrypted)", flush=True)
             else:
-                print("vault: AGEV_VAULT_FILE/AGEV_VAULT_KEY set but unusable "
-                      "(bad key or missing cryptography) — saved servers disabled", flush=True)
+                print(
+                    "vault: AGEV_VAULT_FILE/AGEV_VAULT_KEY set but unusable "
+                    "(bad key or missing cryptography) — saved servers disabled",
+                    flush=True,
+                )
         else:
             print("vault: no AGEV_VAULT_FILE set — saved servers disabled", flush=True)
     try:

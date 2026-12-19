@@ -10,6 +10,7 @@ The values under test are parsed straight out of index.template.html so a
 palette or threshold change in the template is what gets validated — no
 mirrored copy of the palette lives here.
 """
+
 import re
 import unittest
 from pathlib import Path

@@ -94,8 +94,7 @@ class TestBuildQueryOrderByAliasRewrite(unittest.TestCase):
 
     def test_multi_key_order_by(self):
         _, q = build_query(
-            "MATCH (n) RETURN n.label AS lbl, count(*) AS cnt "
-            "ORDER BY lbl, cnt DESC LIMIT 10"
+            "MATCH (n) RETURN n.label AS lbl, count(*) AS cnt ORDER BY lbl, cnt DESC LIMIT 10"
         )
         self.assertEqual(
             q,

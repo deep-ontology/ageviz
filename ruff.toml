@@ -1,0 +1,9 @@
+# AGEViz lint rules. The server intentionally catches broad exceptions at
+# route boundaries (BLE001) and formats user-facing errors without TypeError
+# wrapping (TRY004) — those stay off. Everything else: E/F/W + import order.
+line-length = 100
+target-version = "py312"
+
+[lint]
+select = ["E", "F", "W", "I"]
+ignore = ["E501"]  # long Cypher/literal lines; not worth the churn

@@ -4,6 +4,7 @@
 The frontend must work without a CDN: the whole point is a viewer you can run
 air-gapped next to a database.  Keep vendor/vis-network.min.js checked in.
 """
+
 import pathlib
 import sys
 

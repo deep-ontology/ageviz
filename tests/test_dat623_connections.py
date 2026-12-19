@@ -12,6 +12,7 @@ lives in one shared namespace under the "default" key, and any session user
 AGEV_VAULT_FILE/AGEV_VAULT_KEY unset the feature is disabled (the UI hides
 the sidebar).
 """
+
 import json
 import os
 import sys
@@ -22,8 +23,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
-from cryptography.fernet import Fernet
 import psycopg2
+from cryptography.fernet import Fernet
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -35,6 +36,7 @@ AUTH_SID = "authsid"
 
 
 # ---------- harness ----------
+
 
 class _AuthCookieHeaders:
     """Headers carrying the DAT-622 login cookie (agev_auth)."""
@@ -64,13 +66,16 @@ def vault_env():
     """Point app's vault globals at a fresh temp file + real Fernet key."""
     with tempfile.TemporaryDirectory() as td:
         vf = os.path.join(td, "connections.json")
-        with mock.patch.object(app, "VAULT_FILE", vf), \
-             mock.patch.object(app, "VAULT_KEY", VAULT_KEY.decode("ascii")):
+        with (
+            mock.patch.object(app, "VAULT_FILE", vf),
+            mock.patch.object(app, "VAULT_KEY", VAULT_KEY.decode("ascii")),
+        ):
             yield vf
 
 
 class _FakeTestConn:
     """Fake psycopg2 connection for the /test endpoint (AGE probe queries)."""
+
     closed = 0
 
     def cursor(self):
@@ -97,9 +102,16 @@ def _logout_session():
     app.AUTH_SESSIONS.pop(AUTH_SID, None)
 
 
-PROFILE = {"name": "prod-age", "host": "10.0.0.7", "port": 5433,
-           "database": "datasets", "graph": "demo", "user": "graphro",
-           "password": "hunter2", "notes": "main cluster"}
+PROFILE = {
+    "name": "prod-age",
+    "host": "10.0.0.7",
+    "port": 5433,
+    "database": "datasets",
+    "graph": "demo",
+    "user": "graphro",
+    "password": "hunter2",
+    "notes": "main cluster",
+}
 
 
 class VaultTestCase(unittest.TestCase):
@@ -112,11 +124,15 @@ class VaultTestCase(unittest.TestCase):
 
 class TestVaultStorage(VaultTestCase):
     def test_disabled_without_env(self):
-        with mock.patch.object(app, "VAULT_FILE", ""), \
-             mock.patch.object(app, "VAULT_KEY", VAULT_KEY.decode("ascii")):
+        with (
+            mock.patch.object(app, "VAULT_FILE", ""),
+            mock.patch.object(app, "VAULT_KEY", VAULT_KEY.decode("ascii")),
+        ):
             self.assertFalse(app.vault_available())
-        with mock.patch.object(app, "VAULT_FILE", "/tmp/x.json"), \
-             mock.patch.object(app, "VAULT_KEY", ""):
+        with (
+            mock.patch.object(app, "VAULT_FILE", "/tmp/x.json"),
+            mock.patch.object(app, "VAULT_KEY", ""),
+        ):
             self.assertFalse(app.vault_available())
 
     def test_disabled_with_bad_key(self):
@@ -131,8 +147,7 @@ class TestVaultStorage(VaultTestCase):
             h2 = _auth_handler()
             h2.do_GET()
             code, body = h2.sent[0]
-            self.assertEqual((code, body["available"], len(body["connections"])),
-                             (200, True, 1))
+            self.assertEqual((code, body["available"], len(body["connections"])), (200, True, 1))
             entry = body["connections"][0]
             self.assertNotIn("password", entry)
             self.assertEqual(entry["name"], "prod-age")
@@ -150,11 +165,11 @@ class TestVaultStorage(VaultTestCase):
             self.assertNotIn(b"graphro", raw)
             doc = json.loads(Fernet(VAULT_KEY).decrypt(raw))
             prof = doc[app.VAULT_NAMESPACE]["prod-age"]
-            self.assertNotIn("hunter2", json.dumps(prof))   # password is itself a token
+            self.assertNotIn("hunter2", json.dumps(prof))  # password is itself a token
             self.assertEqual(app._vault_password(prof), "hunter2")
 
     def test_wrong_key_fails_closed(self):
-        with vault_env() as vf:
+        with vault_env():
             _auth_handler(body=dict(PROFILE)).do_POST()
             with mock.patch.object(app, "VAULT_KEY", Fernet.generate_key().decode()):
                 h = _auth_handler()
@@ -204,7 +219,7 @@ class TestProfileValidation(VaultTestCase):
             self.assertEqual(pw, "hunter2")
             h = _auth_handler()
             h.do_GET()
-            self.assertEqual(len(h.sent[0][1]["connections"]), 1)   # updated, not duplicated
+            self.assertEqual(len(h.sent[0][1]["connections"]), 1)  # updated, not duplicated
 
     def test_save_password_false_drops_password(self):
         with vault_env():
@@ -231,19 +246,19 @@ class TestConnectionEndpoints(VaultTestCase):
         with vault_env():
             for label, path, _method in cases:
                 with self.subTest(endpoint=label):
-                    app.AUTH_SESSIONS.pop(AUTH_SID, None)   # no login session
+                    app.AUTH_SESSIONS.pop(AUTH_SID, None)  # no login session
                     with mock.patch.object(app, "AUTH_ENABLED", True):
                         h = _auth_handler(path=path, body=dict(PROFILE))
-                        getattr(h, {"GET": "do_GET", "POST": "do_POST",
-                                    "DELETE": "do_DELETE"}[_method])()
+                        getattr(
+                            h, {"GET": "do_GET", "POST": "do_POST", "DELETE": "do_DELETE"}[_method]
+                        )()
                         self.assertEqual(h.sent[0][0], 401)
 
     def test_named_test_endpoint_with_fake_db(self):
         with vault_env():
             _auth_handler(body=dict(PROFILE)).do_POST()
             h = _auth_handler(path="/api/connections/prod-age/test")
-            with mock.patch.object(app, "connect_db",
-                                   side_effect=lambda cfg: _FakeTestConn()):
+            with mock.patch.object(app, "connect_db", side_effect=lambda cfg: _FakeTestConn()):
                 h.do_POST()
             code, body = h.sent[0]
             self.assertEqual(code, 200)
@@ -256,17 +271,16 @@ class TestConnectionEndpoints(VaultTestCase):
     def test_unsaved_fields_test_endpoint(self):
         with vault_env():
             h = _auth_handler(path="/api/connections/test", body=dict(PROFILE))
-            with mock.patch.object(app, "connect_db",
-                                   side_effect=lambda cfg: _FakeTestConn()):
+            with mock.patch.object(app, "connect_db", side_effect=lambda cfg: _FakeTestConn()):
                 h.do_POST()
             self.assertTrue(h.sent[0][1]["ok"])
 
     def test_test_endpoint_reports_failure_without_raising(self):
         with vault_env():
             h = _auth_handler(path="/api/connections/test", body=dict(PROFILE))
-            with mock.patch.object(app, "connect_db",
-                                   side_effect=psycopg2.OperationalError(
-                                       "connection refused")):
+            with mock.patch.object(
+                app, "connect_db", side_effect=psycopg2.OperationalError("connection refused")
+            ):
                 h.do_POST()
             code, body = h.sent[0]
             self.assertEqual((code, body["ok"]), (200, False))
@@ -286,9 +300,10 @@ class TestConnectionEndpoints(VaultTestCase):
             code, body = h.sent[0]
             self.assertEqual(code, 200)
             cfg = body["config"]
-            self.assertEqual((cfg["host"], cfg["port"], cfg["database"],
-                              cfg["user"], cfg["password"]), 
-                             ("10.0.0.7", 5433, "datasets", "graphro", "hunter2"))
+            self.assertEqual(
+                (cfg["host"], cfg["port"], cfg["database"], cfg["user"], cfg["password"]),
+                ("10.0.0.7", 5433, "datasets", "graphro", "hunter2"),
+            )
             # but the list endpoint never hands it out
             h2 = _auth_handler()
             h2.do_GET()
@@ -314,20 +329,17 @@ class TestConnectionEndpoints(VaultTestCase):
             self.assertEqual(h.sent[0][0], 404)
 
     def test_disabled_vault_503_on_save(self):
-        with mock.patch.object(app, "VAULT_FILE", ""), \
-             mock.patch.object(app, "VAULT_KEY", ""):
+        with mock.patch.object(app, "VAULT_FILE", ""), mock.patch.object(app, "VAULT_KEY", ""):
             h = _auth_handler(body=dict(PROFILE))
             h.do_POST()
             self.assertEqual(h.sent[0][0], 503)
 
     def test_disabled_vault_list_says_unavailable(self):
-        with mock.patch.object(app, "VAULT_FILE", ""), \
-             mock.patch.object(app, "VAULT_KEY", ""):
+        with mock.patch.object(app, "VAULT_FILE", ""), mock.patch.object(app, "VAULT_KEY", ""):
             h = _auth_handler()
             h.do_GET()
             code, body = h.sent[0]
-            self.assertEqual((code, body["available"], body["connections"]),
-                             (200, False, []))
+            self.assertEqual((code, body["available"], body["connections"]), (200, False, []))
 
 
 class TestSharedNamespace(VaultTestCase):
@@ -343,7 +355,7 @@ class TestSharedNamespace(VaultTestCase):
 
     def test_list_is_identical_whatever_the_session_user(self):
         with vault_env():
-            _auth_handler(body=dict(PROFILE)).do_POST()   # saved while "alice"
+            _auth_handler(body=dict(PROFILE)).do_POST()  # saved while "alice"
             for user in ("bob", "mallory"):
                 with self.subTest(user=user):
                     _login_session(user)
@@ -352,8 +364,7 @@ class TestSharedNamespace(VaultTestCase):
                     conns = h.sent[0][1]["connections"]
                     self.assertEqual(len(conns), 1)
                     self.assertEqual(conns[0]["name"], "prod-age")
-                    h2 = _auth_handler(user=user,
-                                       path="/api/connections/prod-age/connect")
+                    h2 = _auth_handler(user=user, path="/api/connections/prod-age/connect")
                     h2.do_POST()
                     self.assertEqual(h2.sent[0][0], 200)
                     self.assertEqual(h2.sent[0][1]["config"]["password"], "hunter2")
@@ -386,10 +397,10 @@ class TestFrontendSavedServers(unittest.TestCase):
 
     def test_save_dialog_with_test_button_and_password_checkbox(self):
         self.assertIn('id="conn-dialog"', self.tpl)
-        self.assertIn('id="cd-savepw"', self.tpl)          # save-checkbox
-        self.assertIn('id="cd-test"', self.tpl)            # Test button
+        self.assertIn('id="cd-savepw"', self.tpl)  # save-checkbox
+        self.assertIn('id="cd-test"', self.tpl)  # Test button
         self.assertIn('id="cd-delete"', self.tpl)
-        self.assertIn("/api/connections/test", self.tpl)   # unsaved-fields probe
+        self.assertIn("/api/connections/test", self.tpl)  # unsaved-fields probe
 
     def test_edit_entry_points(self):
         self.assertIn("✎", self.tpl)
@@ -397,7 +408,7 @@ class TestFrontendSavedServers(unittest.TestCase):
 
     def test_password_is_never_persisted_client_side(self):
         # localStorage is only used for the DAT-626 colour palette
-        self.assertIn('localStorage.setItem(colStoreKey()', self.tpl)
+        self.assertIn("localStorage.setItem(colStoreKey()", self.tpl)
         self.assertEqual(self.tpl.count("localStorage.setItem"), 1)
         self.assertNotIn("ageviz:password", self.tpl)
 
@@ -407,8 +418,11 @@ class TestFrontendSavedServers(unittest.TestCase):
     def test_built_index_html_is_in_sync(self):
         vendor = (ROOT / "vendor" / "vis-network.min.js").read_text()
         built = (ROOT / "index.html").read_text()
-        self.assertEqual(built, self.tpl.replace("__VIS__", vendor),
-                         "index.html is stale — run `make build` after editing index.template.html")
+        self.assertEqual(
+            built,
+            self.tpl.replace("__VIS__", vendor),
+            "index.html is stale — run `make build` after editing index.template.html",
+        )
 
 
 if __name__ == "__main__":

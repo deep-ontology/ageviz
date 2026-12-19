@@ -19,10 +19,17 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import psycopg2  # noqa: E402
+
 import app  # noqa: E402
 
-CFG = {"host": "bastion-forwarded", "port": 5432, "database": "demo",
-       "user": "viewer", "password": "pw", "graph": "g"}
+CFG = {
+    "host": "bastion-forwarded",
+    "port": 5432,
+    "database": "demo",
+    "user": "viewer",
+    "password": "pw",
+    "graph": "g",
+}
 QUERY = {"query": "MATCH (n) RETURN n", "graph": "g"}
 
 
@@ -97,13 +104,15 @@ class TestDurableConnection(unittest.TestCase):
     def _patch_connect(self, conns):
         """Patch app.connect_db to hand out the given FakeConns in order."""
         record = []
+
         def fake_connect(cfg):
             record.append(dict(cfg))
             return conns.pop(0)
+
         return mock.patch.object(app, "connect_db", side_effect=fake_connect), record
 
     def test_query_survives_tunnel_drop_midflight(self):
-        dead = FakeConn(fail_next=True)   # healthy socket, dies on execute
+        dead = FakeConn(fail_next=True)  # healthy socket, dies on execute
         fresh = FakeConn()
         sid, sess = _make_session(dead)
         p, record = self._patch_connect([fresh])
@@ -121,7 +130,7 @@ class TestDurableConnection(unittest.TestCase):
 
     def test_query_reconnects_when_conn_already_dead(self):
         dead = FakeConn()
-        dead.closed = 1                 # tunnel died between requests
+        dead.closed = 1  # tunnel died between requests
         fresh = FakeConn()
         sid, _ = _make_session(dead)
         p, record = self._patch_connect([fresh])
@@ -140,8 +149,7 @@ class TestDurableConnection(unittest.TestCase):
         with p:
             h = _bare_handler(sid)
             h._graphs()
-        self.assertEqual(h.sent, [(200, {"graphs": ["g1", "g2"], "graph": "g",
-                                         "rowCount": 2})])
+        self.assertEqual(h.sent, [(200, {"graphs": ["g1", "g2"], "graph": "g", "rowCount": 2})])
         self.assertIs(sess.conn, fresh)
         self.assertEqual(record, [CFG])
 
@@ -149,14 +157,16 @@ class TestDurableConnection(unittest.TestCase):
         dead = FakeConn(fail_next=True)
         sid, sess = _make_session(dead)
         record = []
+
         def failing_connect(cfg):
             record.append(dict(cfg))
             raise psycopg2.OperationalError("could not connect to server")
+
         with mock.patch.object(app, "connect_db", side_effect=failing_connect):
             h = _bare_handler(sid)
             with self.assertRaises(psycopg2.OperationalError):
                 h._query(QUERY)
-        self.assertEqual(len(record), 1)   # only the reconnect attempt: the
+        self.assertEqual(len(record), 1)  # only the reconnect attempt: the
         # first execute reused the cached (then-healthy-looking) connection
         self.assertIsNone(sess.conn)
 
@@ -172,10 +182,12 @@ class TestDurableConnection(unittest.TestCase):
         self.assertEqual(h.sent[0], (401, {"error": "not connected"}))
 
     def test_non_connection_errors_are_not_swallowed(self):
-        conn = FakeConn(err=psycopg2.ProgrammingError("syntax error at or near \"X\""))
+        conn = FakeConn(err=psycopg2.ProgrammingError('syntax error at or near "X"'))
         sid, _ = _make_session(conn)
+
         def fake_connect(cfg):
             raise AssertionError("must not reconnect for a non-connection error")
+
         with mock.patch.object(app, "connect_db", side_effect=fake_connect):
             h = _bare_handler(sid)
             with self.assertRaises(psycopg2.ProgrammingError):

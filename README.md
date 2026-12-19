@@ -166,3 +166,16 @@ python3 app.py                 # http://localhost:8000
 ## Licence
 
 Apache-2.0. See [LICENSE](LICENSE).
+
+## Pre-commit (ruff + unit tests)
+
+Every commit runs **ruff** (lint + format) and the **full unit suite** before it lands:
+
+```bash
+pip install pre-commit && pre-commit install   # once per clone
+```
+
+Config: `.pre-commit-config.yaml` + `ruff.toml` (rules: E/F/W/I, long lines ignored).
+The unit-test hook resolves a pytest-capable python via `scripts/pre_commit_tests.sh`
+(repo venv → `$AGEVIZ_PYTHON` → sibling checkout venv → PATH). CI runs the same
+`ruff check` as a required lint job.

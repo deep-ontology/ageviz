@@ -5,6 +5,7 @@ caps.py is the single source of truth (DEFAULT_ROW_LIMIT 200, MAX_ROW_LIMIT
 it and clamp with a truncated notice — never an error.  /api/meta surfaces
 the caps so clients can render honest "showing N of M" banners.
 """
+
 import sys
 import threading
 import time
@@ -24,6 +25,7 @@ ALL_QUERY_ENDPOINTS = [V_QUERY_CYPHER, V_QUERY_SQL, V_GRAPHS]
 
 
 # ---------- harness ----------
+
 
 class _FakeCursor:
     def __init__(self, rows):
@@ -124,8 +126,7 @@ class TestCapsModule(unittest.TestCase):
         self.assertTrue(caps.has_top_level_limit("SELECT * FROM t LIMIT 10"))
         self.assertFalse(caps.has_top_level_limit("SELECT * FROM t WHERE s = 'LIMIT 1'"))
         self.assertFalse(caps.has_top_level_limit("-- LIMIT 9\nSELECT * FROM t"))
-        self.assertFalse(caps.has_top_level_limit(
-            "SELECT * FROM (SELECT * FROM t LIMIT 5) x"))
+        self.assertFalse(caps.has_top_level_limit("SELECT * FROM (SELECT * FROM t LIMIT 5) x"))
         self.assertEqual(caps.sql_row_cap("SELECT * FROM t"), 200)
         self.assertEqual(caps.sql_row_cap("SELECT * FROM t LIMIT 999999"), 1000)
 
@@ -219,7 +220,8 @@ class TestQueryPathsParametrised(unittest.TestCase):
         h.path = "/api/meta"
         h.headers = _AuthCookieHeaders("authsid")
         app.AUTH_SESSIONS["authsid"] = {
-            "user": "tester", "expires": time.time() + 999,
+            "user": "tester",
+            "expires": time.time() + 999,
         }
         try:
             h.sent = []
@@ -229,10 +231,15 @@ class TestQueryPathsParametrised(unittest.TestCase):
             app.AUTH_SESSIONS.pop("authsid", None)
         code, body = h.sent[0]
         self.assertEqual(code, 200)
-        self.assertEqual(body["caps"], {
-            "row_limit_default": 200, "row_limit_max": 1000,
-            "graph_node_cap": 500, "graph_edge_cap": 500,
-        })
+        self.assertEqual(
+            body["caps"],
+            {
+                "row_limit_default": 200,
+                "row_limit_max": 1000,
+                "graph_node_cap": 500,
+                "graph_edge_cap": 500,
+            },
+        )
 
 
 class TestFrontendCaps(unittest.TestCase):
@@ -242,10 +249,10 @@ class TestFrontendCaps(unittest.TestCase):
         self.tpl = (ROOT / "index.template.html").read_text()
 
     def test_meta_caps_feed_the_graph_builder(self):
-        self.assertIn('/api/meta', self.tpl)
-        self.assertIn('graph_node_cap', self.tpl)
-        self.assertIn('graph_edge_cap', self.tpl)
-        self.assertIn('build(rows, state.caps)', self.tpl)
+        self.assertIn("/api/meta", self.tpl)
+        self.assertIn("graph_node_cap", self.tpl)
+        self.assertIn("graph_edge_cap", self.tpl)
+        self.assertIn("build(rows, state.caps)", self.tpl)
 
     def test_showing_n_of_m_banner_exists(self):
         self.assertIn('id="graph-banner"', self.tpl)
@@ -259,8 +266,11 @@ class TestFrontendCaps(unittest.TestCase):
     def test_built_index_html_is_in_sync(self):
         vendor = (ROOT / "vendor" / "vis-network.min.js").read_text()
         built = (ROOT / "index.html").read_text()
-        self.assertEqual(built, (ROOT / "index.template.html").read_text().replace("__VIS__", vendor),
-                         "index.html is stale — run `make build` after editing index.template.html")
+        self.assertEqual(
+            built,
+            (ROOT / "index.template.html").read_text().replace("__VIS__", vendor),
+            "index.html is stale — run `make build` after editing index.template.html",
+        )
 
 
 if __name__ == "__main__":
