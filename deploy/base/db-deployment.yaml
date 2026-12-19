@@ -1,0 +1,61 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ageviz-db
+  labels:
+    app.kubernetes.io/name: ageviz-db
+    app.kubernetes.io/component: database
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate   # RWO PVC: stop the old pod before the new one mounts it
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ageviz-db
+      app.kubernetes.io/component: database
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ageviz-db
+        app.kubernetes.io/component: database
+    spec:
+      containers:
+        - name: ageviz-db
+          # DAT-565 image: Apache AGE 1.6.0 + pgvector on PostgreSQL 16.
+          # Built from db/Dockerfile; see docs/db-image.md. After the first
+          # push to ghcr.io, retag here or via the dev overlay.
+          image: ghcr.io/deep-ontology/ageviz-db:PG16_1.6.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: pg
+              containerPort: 5432
+          env:
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: ageviz-db-credentials
+                  key: password
+          args: ["postgres", "-c", "shared_preload_libraries=age"]
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "postgres"]
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-U", "postgres"]
+            initialDelaySeconds: 30
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 1Gi
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: ageviz-db-data

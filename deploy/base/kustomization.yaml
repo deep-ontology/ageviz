@@ -1,0 +1,18 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - db-secret.yaml
+  - db-pvc.yaml
+  - db-deployment.yaml
+  - db-service.yaml
+  - ageviz-deployment.yaml
+  - ageviz-service.yaml
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: ageviz
+    includeSelectors: false
+    includeTemplates: true
+images:
+  - name: ghcr.io/deep-ontology/ageviz
+    newTag: latest
