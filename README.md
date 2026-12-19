@@ -77,6 +77,8 @@ docker run -p 8000:8000 \
 
 | `AGEV_USERS_FILE` | path to the JSON users file (see below); required to log in |
 | `AGEV_SESSION_TTL` | login session lifetime in seconds (default `28800` = 8 h) |
+| `AGEV_VAULT_FILE` | path to the saved-connections vault file (see below); when unset (or `AGEV_VAULT_KEY` unusable) the Saved servers feature is disabled and the UI hides its sidebar |
+| `AGEV_VAULT_KEY` | Fernet key encrypting the vault contents — a 32-byte urlsafe-base64 string (see below) |
 
 ### Login & sessions (DAT-622)
 
@@ -113,6 +115,46 @@ Without `AGEV_USERS_FILE` nobody can log in (fails closed).
 When `AGEV_HOST` and `AGEV_USER` are set, the UI auto-connects and the password field can stay empty.
 `GET /api/meta` reports whether the colour advisor is available (`vision.available`) so the UI can hide it.
 The luminance-based default label colouring never depends on the advisor — it works fully offline.
+
+### Saved servers (DAT-623)
+
+pgAdmin-style saved connections: a "Saved servers" sidebar section where a click
+on a server fills the connection fields (including its password) and connects in
+one step; ✎ / right-click opens an edit dialog with **Test** (a real psycopg2
+probe that reports latency, the AGE extension version and the graph list) and
+**Delete**; the 💾 **Save** button registers/updates a profile from the current
+connection fields, with a *save password* checkbox (on by default).
+
+Storage: profiles live in ONE JSON vault file whose **entire contents are
+encrypted at rest** with Fernet (from `cryptography`), atomically written and
+chmod 600. It is NOT keyed by login user — AGEViz is open access, so every
+profile sits in one shared namespace: `{"default": {"<server name>": {...}}}`
+with fields `name, host, port, database, graph, user, password (encrypted),
+notes`. Passwords are additionally encrypted as standalone Fernet tokens inside
+that already-encrypted document. The plaintext password exists only transiently
+in memory: it is never on disk, never in any GET response, and never persisted
+client-side (no cookies, no localStorage).
+
+API (all behind the request gate): `GET /api/connections` (list **without**
+passwords), `POST /api/connections` (create/update), `POST
+/api/connections/test` and `POST /api/connections/<name>/test` (connect +
+graph listing → `ok/latency_ms/graphs/server_version` or `ok:false/error`),
+`POST /api/connections/<name>/connect` (one-click config hand-off, password
+included), `DELETE /api/connections/<name>`.
+
+Setup:
+
+```bash
+# generate a key (do this once per deployment, keep it secret):
+python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+
+# e.g. docker-compose / k8s:
+#   AGEV_VAULT_FILE=/etc/ageviz/connections.json   (host-mount or secret volume)
+#   AGEV_VAULT_KEY=<the generated key>             (secret, not in the repo)
+```
+
+With `AGEV_VAULT_FILE` unset, or a missing/unusable key, the feature fails
+closed: every endpoint reports "disabled" and the sidebar stays hidden.
 
 ## Development
 
