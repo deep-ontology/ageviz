@@ -513,7 +513,7 @@ class TestOpenMode(unittest.TestCase):
 
     def test_open_mode_login_is_disabled(self):
         h = _handler("/api/login")
-        h._body = lambda: {"username": "ibrahim", "password": "x"}
+        h._body = lambda: {"username": "demo-user", "password": "x"}
         app.Handler.do_POST(h)
         self.assertEqual(h.sent[0]["code"], 400)
         self.assertIn("disabled", str(h.sent[0]["body"]))

@@ -33,7 +33,7 @@ SESSION_COOKIE = "agev_sid"  # DB-connection session cookie (pre-existing)
 AUTH_COOKIE = "agev_auth"  # login session cookie (HttpOnly, server-side)
 USERS_FILE = os.environ.get("AGEV_USERS_FILE", "")  # path to JSON users file (a secret)
 
-# Ibrahim 2026-12-19: auth is optional. Default = enabled iff AGEV_USERS_FILE
+# Auth is optional. Default = enabled iff AGEV_USERS_FILE
 # is set (back-compat with the fail-closed login). Set AGEV_AUTH_ENABLED=0
 # for an open viewer (no login, no user/pass).
 _auth_env = os.environ.get("AGEV_AUTH_ENABLED", "").strip().lower()
