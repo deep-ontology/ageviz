@@ -110,7 +110,6 @@ python -c "from argon2 import PasswordHasher; print(PasswordHasher().hash('your-
 ```
 
 Without `AGEV_USERS_FILE` nobody can log in (fails closed).
->>>>>>> origin/main
 
 When `AGEV_HOST` and `AGEV_USER` are set, the UI auto-connects and the password field can stay empty.
 `GET /api/meta` reports whether the colour advisor is available (`vision.available`) so the UI can hide it.
