@@ -13,7 +13,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.cookies import SimpleCookie
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 import urllib.request
 
 import psycopg2
@@ -58,6 +58,120 @@ SERVER_CONN = {
 AUTO_CONNECT = bool(SERVER_CONN["host"] and SERVER_CONN["user"])
 APP_VERSION = os.environ.get("AGEVIZ_VERSION", "dev")
 STARTED_AT = time.time()
+
+# --- saved-connection vault (DAT-623) -----------------------------------------
+# pgAdmin-style saved servers stored in ONE JSON vault file whose ENTIRE
+# contents are encrypted at rest with Fernet.  The path comes from
+# AGEV_VAULT_FILE, the 32-byte urlsafe-base64 key from AGEV_VAULT_KEY
+# (generate one: python3 -c "from cryptography.fernet import Fernet; \
+#  print(Fernet.generate_key().decode())").  No plaintext profile — above all
+# no password — is ever written to disk; with AGEV_VAULT_FILE or AGEV_VAULT_KEY
+# unset the feature is disabled entirely and the UI hides the sidebar.
+# The vault is NOT keyed by login user: AGEViz runs open-access (DAT-622 auth
+# is optional), so every profile lives in one shared namespace under the
+# "default" key: {"default": {"<server name>": profile}}.
+VAULT_FILE = os.environ.get("AGEV_VAULT_FILE", "")
+VAULT_KEY = os.environ.get("AGEV_VAULT_KEY", "")
+VAULT_NAME_RE = re.compile(r"^[\w][\w .-]{0,63}$")   # URL-path-safe server name
+VAULT_FIELDS = ("name", "host", "port", "database", "graph", "user", "notes")
+VAULT_NAMESPACE = "default"
+VAULT_SUB_RE = re.compile(r"^/api/connections/([^/]+)/(test|connect)$")
+VAULT_DEL_RE = re.compile(r"^/api/connections/([^/]+)$")
+
+
+def _fernet():
+    from cryptography.fernet import Fernet
+    return Fernet(VAULT_KEY.encode("ascii"))
+
+
+def vault_available():
+    """Feature gate: needs both a vault path and a usable Fernet key."""
+    if not VAULT_FILE or not VAULT_KEY:
+        return False
+    try:
+        _fernet()
+        return True
+    except Exception:
+        return False
+
+
+def vault_read():
+    """Decrypt + parse the vault file; {} when it does not exist yet.
+
+    Any other failure (bad key, corrupted file) raises — callers fail closed.
+    """
+    try:
+        with open(VAULT_FILE, "rb") as f:
+            token = f.read().strip()
+    except FileNotFoundError:
+        return {}
+    if not token:
+        return {}
+    data = json.loads(_fernet().decrypt(token).decode("utf-8"))
+    return data if isinstance(data, dict) else {}
+
+
+def vault_write(data):
+    """Encrypt the whole vault document and atomically replace the file.
+
+    Atomic rename so a crash mid-write can never leave a half-written vault;
+    the file is chmod 600 as defence in depth (it is ciphertext anyway).
+    """
+    token = _fernet().encrypt(json.dumps(data, sort_keys=True).encode("utf-8"))
+    tmp = VAULT_FILE + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(token)
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, VAULT_FILE)
+
+
+def _vault_servers(data):
+    """The shared server namespace: {name: profile} (open access — no user keying)."""
+    return data.setdefault(VAULT_NAMESPACE, {})
+
+
+def _vault_profile(body, existing=None):
+    """Validate a save request into a profile dict (password stored encrypted).
+
+    Password rules: save_password=False drops any stored password; a non-empty
+    password (re)sets it; an empty password on update keeps the stored one.
+    """
+    existing = existing or {}
+    name = str(body.get("name") or existing.get("name") or "").strip()
+    if not VAULT_NAME_RE.match(name):
+        raise ValueError("invalid server name (letters, digits, space, ., -, _; max 64)")
+    try:
+        port = int(body.get("port", existing.get("port")) or 5432)
+    except (TypeError, ValueError):
+        raise ValueError("port must be an integer")
+    password = str(body.get("password") or "")
+    if body.get("save_password") is False:
+        pw = ""
+    elif password:
+        pw = _fernet().encrypt(password.encode("utf-8")).decode("ascii")
+    else:
+        pw = existing.get("password", "")
+    return {
+        "name": name,
+        "host": str(body.get("host") or "").strip(),
+        "port": port,
+        "database": str(body.get("database") or "").strip(),
+        "graph": str(body.get("graph") or "").strip(),
+        "user": str(body.get("user") or "").strip(),
+        "password": pw,
+        "notes": str(body.get("notes") or "").strip(),
+    }
+
+
+def _vault_password(prof):
+    """Decrypt a profile's password; empty profiles yield \"\"."""
+    token = prof.get("password") or ""
+    if not token:
+        return ""
+    return _fernet().decrypt(token.encode("ascii")).decode("utf-8")
 
 
 # --- vision colour advisor (DAT-626) ----------------------------------------
@@ -570,6 +684,8 @@ class Handler(BaseHTTPRequestHandler):
                            "model": cfg["model"] if vision_available() else None},
                 "auth": AUTH_ENABLED,
             })
+        if path == "/api/connections":
+            return self._connections_list()
         if path == "/api/health":
             return self._send(200, {"ok": True, "sessions": len(SESSIONS)})
         if path == "/version":
@@ -588,6 +704,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(401, {"error": "unauthorized"})
             if path == "/api/connect":
                 return self._connect(self._body())
+            if path == "/api/connections":
+                return self._connection_save(self._body())
+            if path == "/api/connections/test":
+                return self._connection_test(self._body())
+            m = VAULT_SUB_RE.match(path)
+            if m:
+                return self._connection_sub(m.group(2), unquote(m.group(1)))
             if path == "/api/graphs":
                 return self._graphs()
             if path == "/api/query":
@@ -686,6 +809,102 @@ class Handler(BaseHTTPRequestHandler):
             ("Set-Cookie", f"{AUTH_COOKIE}=; {expire}"),
             ("Set-Cookie", f"{SESSION_COOKIE}=; {expire}"),
         ])
+
+    # ---------- saved servers (DAT-623) ----------
+    def _connections_list(self):
+        """List the saved servers — NEVER their passwords."""
+        out = {"available": vault_available(), "connections": []}
+        if not out["available"]:
+            return self._send(200, out)
+        try:
+            with LOCK:
+                servers = vault_read().get(VAULT_NAMESPACE, {})
+        except Exception as e:
+            out["available"] = False
+            out["error"] = f"vault unreadable ({type(e).__name__})"
+            return self._send(200, out)
+        out["connections"] = [{k: p.get(k) for k in VAULT_FIELDS}
+                              for p in servers.values()]
+        return self._send(200, out)
+
+    def _connection_save(self, body):
+        """Create or update a saved profile (POST /api/connections)."""
+        if not vault_available():
+            return self._send(503, {"error": "saved servers are disabled "
+                                            "(set AGEV_VAULT_FILE and AGEV_VAULT_KEY)"})
+        name = str(body.get("name") or "").strip()
+        with LOCK:
+            data = vault_read()
+            servers = _vault_servers(data)
+            prof = _vault_profile(body, servers.get(name))
+            servers[prof["name"]] = prof
+            vault_write(data)
+        return self._send(200, {"ok": True,
+                                "connection": {k: prof.get(k) for k in VAULT_FIELDS}})
+
+    def _connection_profile(self, name):
+        """(profile, decrypted password) for a saved server, else (None, None)."""
+        try:
+            with LOCK:
+                prof = vault_read().get(VAULT_NAMESPACE, {}).get(name)
+        except Exception:
+            return None, None
+        if not prof:
+            return None, None
+        return prof, _vault_password(prof)
+
+    def _connection_sub(self, action, name):
+        """POST /api/connections/<name>/test and /connect (profile-scoped)."""
+        prof, pw = self._connection_profile(name)
+        if prof is None:
+            return self._send(404, {"error": "no such saved server"})
+        if action == "test":
+            return self._connection_test(dict(prof, password=pw), name=name)
+        # one-click connect: hand the config (password included) to the UI for
+        # this request only — it is never cached client-side or logged.
+        return self._send(200, {"ok": True, "name": name, "config": {
+            "host": prof["host"], "port": prof["port"],
+            "database": prof["database"], "user": prof["user"],
+            "graph": prof["graph"], "password": pw}})
+
+    def _connection_test(self, cfg, name=None):
+        """Real psycopg2 connect + graph listing; always answers {ok: ...}."""
+        t0 = time.time()
+        try:
+            conn = connect_db(cfg)
+            try:
+                graphs = [r[0] for r in
+                          self._fetch_all(conn, "SELECT name FROM ag_catalog.ag_graph")]
+                version = self._server_version(conn)
+            finally:
+                conn.close()
+        except psycopg2.Error as e:
+            msg = str(e).strip().splitlines()[0] if str(e).strip() else "database error"
+            return self._send(200, {"ok": False, "name": name, "error": msg})
+        except Exception as e:
+            return self._send(200, {"ok": False, "name": name, "error": str(e)})
+        return self._send(200, {"ok": True, "name": name,
+                                "latency_ms": int((time.time() - t0) * 1000),
+                                "graphs": graphs, "server_version": version})
+
+    def do_DELETE(self):
+        path = urlparse(self.path).path
+        if not self._authed():
+            return self._send(401, {"error": "unauthorized"})
+        m = VAULT_DEL_RE.match(path)
+        if not m:
+            return self._send(404, {"error": "not found"})
+        if not vault_available():
+            return self._send(503, {"error": "saved servers are disabled"})
+        name = unquote(m.group(1))
+        with LOCK:
+            data = vault_read()
+            servers = _vault_servers(data)
+            if name not in servers:
+                return self._send(404, {"error": "no such saved server"})
+            del servers[name]
+            vault_write(data)
+        return self._send(200, {"ok": True})
 
     def _graphs(self):
         _, sess, _ = self._session(create=False)
@@ -842,6 +1061,14 @@ def main():
             print(f"auth: {len(load_users(USERS_FILE))} user(s) from {USERS_FILE}", flush=True)
         except Exception as e:
             print(f"auth: users file unreadable ({type(e).__name__}) — login fails closed", flush=True)
+        if VAULT_FILE or VAULT_KEY:
+            if vault_available():
+                print(f"vault: saved servers at {VAULT_FILE} (encrypted)", flush=True)
+            else:
+                print("vault: AGEV_VAULT_FILE/AGEV_VAULT_KEY set but unusable "
+                      "(bad key or missing cryptography) — saved servers disabled", flush=True)
+        else:
+            print("vault: no AGEV_VAULT_FILE set — saved servers disabled", flush=True)
     try:
         srv.serve_forever()
     finally:
