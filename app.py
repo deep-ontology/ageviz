@@ -24,6 +24,17 @@ SESSIONS = {}
 LOCK = threading.Lock()
 IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
+# --- login / session auth (DAT-622) -----------------------------------------
+AUTH_SESSIONS = {}   # auth sid -> {"user": str, "expires": unix ts}
+LOGIN_FAILS = {}     # lowercase username -> {"fails": n, "locked_until": ts}
+SESSION_COOKIE = "agev_sid"    # DB-connection session cookie (pre-existing)
+AUTH_COOKIE = "agev_auth"      # login session cookie (HttpOnly, server-side)
+USERS_FILE = os.environ.get("AGEV_USERS_FILE", "")   # path to JSON users file (a secret)
+SESSION_TTL = int(os.environ.get("AGEV_SESSION_TTL", "28800"))  # 8h
+LOGIN_MAX_FAILS = 5
+LOGIN_BACKOFF_BASE = 30   # seconds; first lockout window, doubles per extra failure
+LOGIN_BACKOFF_CAP = 900   # seconds
+
 SERVER_CONN = {
     "host": os.environ.get("AGEV_HOST", ""),
     "port": int(os.environ.get("AGEV_PORT", "5432") or 5432),
@@ -205,6 +216,96 @@ def capped_cypher(cypher):
     return names, _assemble(head, tail, alias_map), limit
 
 
+# --- login / session auth (DAT-622) -----------------------------------------
+
+def _now():
+    """Indirection over time.time so tests can drive a fake clock."""
+    return time.time()
+
+
+def load_users(path):
+    """Load {username: password_hash} from the JSON users file.
+
+    Accepts either {"users": [...]} or a bare list of
+    {"username": ..., "password_hash": ...} objects.  Only argon2/bcrypt
+    hashes are accepted: a plaintext "password" style value is rejected so
+    a miswritten file can never silently enable plaintext comparison.
+    """
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    entries = data.get("users") if isinstance(data, dict) else data
+    if not isinstance(entries, list):
+        raise ValueError("users file must be a JSON list or {\"users\": [...]}")
+    users = {}
+    for e in entries:
+        if not isinstance(e, dict):
+            raise ValueError("each user entry must be an object")
+        name = str(e.get("username") or "").strip()
+        h = str(e.get("password_hash") or "").strip()
+        if not name or not h:
+            raise ValueError("every user needs username and password_hash")
+        if not h.startswith(("$argon2", "$2a$", "$2b$", "$2y$")):
+            raise ValueError(f"user {name!r}: password_hash must be an "
+                             "argon2 or bcrypt hash — never plaintext")
+        users[name] = h
+    return users
+
+
+def _verify_hash(h, password):
+    """Dispatch on the hash prefix; any library problem fails closed."""
+    try:
+        if h.startswith("$argon2"):
+            from argon2 import PasswordHasher
+            from argon2.exceptions import VerifyMismatchError
+            try:
+                return bool(PasswordHasher().verify(h, password))
+            except VerifyMismatchError:
+                return False
+        if h.startswith(("$2a$", "$2b$", "$2y$")):
+            import bcrypt
+            return bcrypt.checkpw(
+                password.encode("utf-8"), h.encode("ascii"))
+    except Exception:
+        return False
+    return False
+
+
+def verify_password(username, password, users):
+    """True iff username exists and password matches its stored hash.
+
+    Unknown usernames burn a same-cost hash comparison so response timing
+    cannot distinguish them from known users with wrong passwords.
+    """
+    h = users.get(username)
+    if not h:
+        _verify_hash("$argon2id$v=19$m=65536,t=4,p=1$"
+                     "c2FsdHNhbHRzYWx0c2FsdA$3q2+7wPlaceholderHashValueDoNotMatch",
+                     password)
+        return False
+    return _verify_hash(h, password)
+
+
+def _login_gate(key, now):
+    """Seconds the username is still locked out for; 0 when allowed."""
+    rec = LOGIN_FAILS.get(key)
+    if rec and now < rec.get("locked_until", 0):
+        return int(rec["locked_until"] - now) + 1
+    return 0
+
+
+def _record_login_failure(key, now):
+    rec = LOGIN_FAILS.setdefault(key, {"fails": 0, "locked_until": 0})
+    rec["fails"] += 1
+    if rec["fails"] >= LOGIN_MAX_FAILS:
+        over = rec["fails"] - LOGIN_MAX_FAILS
+        rec["locked_until"] = now + min(
+            LOGIN_BACKOFF_BASE * (2 ** over), LOGIN_BACKOFF_CAP)
+
+
+def _clear_login_failures(key):
+    LOGIN_FAILS.pop(key, None)
+
+
 def connect_db(cfg):
     conn = psycopg2.connect(
         host=cfg["host"], port=int(cfg.get("port") or 5432),
@@ -285,20 +386,47 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype + ("; charset=utf-8" if ctype.startswith("text/") else ""))
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
-        for k, v in (extra or {}).items():
+        items = extra.items() if isinstance(extra, dict) else (extra or [])
+        for k, v in items:
             self.send_header(k, v)
         self.end_headers()
         self.wfile.write(raw)
 
-    def _cookie_sid(self):
+    def _cookie(self, name):
         raw = self.headers.get("Cookie", "")
         if not raw:
-            return None, None
+            return None
         c = SimpleCookie()
-        c.load(raw)
-        if "agev_sid" in c:
-            return c["agev_sid"].value, None
-        return None, None
+        try:
+            c.load(raw)
+        except Exception:
+            return None
+        return c[name].value if name in c else None
+
+    def _cookie_sid(self):
+        return self._cookie(SESSION_COOKIE), None
+
+    def _authed(self):
+        """(sid, entry) for a live login session, else None.
+
+        Expired sessions are pruned server-side on sight, so an expired
+        cookie is indistinguishable from a logged-out one.
+        """
+        sid = self._cookie(AUTH_COOKIE)
+        if not sid:
+            return None
+        with LOCK:
+            entry = AUTH_SESSIONS.get(sid)
+            if entry is None:
+                return None
+            if _now() >= entry["expires"]:
+                AUTH_SESSIONS.pop(sid, None)
+                return None
+        return sid, entry
+
+    def _serve_login(self):
+        with open(os.path.join(HERE, "login.html"), "rb") as f:
+            return self._send(200, f.read(), "text/html")
 
     def _session(self, create=True):
         sid, _ = self._cookie_sid()
@@ -322,9 +450,18 @@ class Handler(BaseHTTPRequestHandler):
     # ---------- routes ----------
     def do_GET(self):
         path = urlparse(self.path).path
+        if path == "/healthz":
+            return self._send(200, {"ok": True})
         if path in ("/", "/index.html"):
+            # unauthenticated browsers get the login page, never the viewer
+            if not self._authed():
+                return self._serve_login()
             with open(os.path.join(HERE, "index.html"), "rb") as f:
                 return self._send(200, f.read(), "text/html")
+        if path == "/login":
+            return self._serve_login()
+        if not self._authed():
+            return self._send(401, {"error": "unauthorized"})
         if path == "/api/config":
             return self._send(200, {
                 "auto": AUTO_CONNECT,
@@ -338,8 +475,6 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"version": APP_VERSION, "caps": caps.caps_payload()})
         if path == "/api/health":
             return self._send(200, {"ok": True, "sessions": len(SESSIONS)})
-        if path == "/healthz":
-            return self._send(200, {"ok": True})
         if path == "/version":
             return self._send(200, {"name": "AGEViz", "version": APP_VERSION,
                                     "uptime_s": int(time.time() - STARTED_AT)})
@@ -348,12 +483,18 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urlparse(self.path).path
         try:
+            if path == "/api/login":
+                return self._login(self._body())
+            if not self._authed():
+                return self._send(401, {"error": "unauthorized"})
             if path == "/api/connect":
                 return self._connect(self._body())
             if path == "/api/graphs":
                 return self._graphs()
             if path == "/api/query":
                 return self._query(self._body())
+            if path == "/api/logout":
+                return self._logout()
             if path == "/api/disconnect":
                 sid, sess, _ = self._session(create=False)
                 if sess:
@@ -389,9 +530,59 @@ class Handler(BaseHTTPRequestHandler):
         graphs = [r[0] for r in self._fetch_all(conn, "SELECT name FROM ag_catalog.ag_graph")]
         graph = cfg["graph"] if cfg["graph"] in graphs else (graphs[0] if graphs else "")
         sess.cfg["graph"] = graph
-        extra = {"Set-Cookie": f"agev_sid={sid}; Path=/; HttpOnly; SameSite=Lax"} if new else None
+        extra = {"Set-Cookie": f"{SESSION_COOKIE}={sid}; Path=/; HttpOnly; SameSite=Lax"} if new else None
         return self._send(200, {"ok": True, "graphs": graphs, "graph": graph,
                                 "server_version": self._server_version(conn)}, extra=extra)
+
+    def _login(self, body):
+        """Verify credentials against the users file, then mint a session.
+
+        Passwords are only ever compared against argon2/bcrypt hashes read
+        from AGEV_USERS_FILE (a secret path — the file never ships with the
+        repo).  Failures are rate-limited per username with exponential
+        backoff; the error text never distinguishes unknown user from bad
+        password.
+        """
+        username = str(body.get("username") or "").strip()
+        password = body.get("password") or ""
+        if not username or not password:
+            return self._send(400, {"error": "username and password are required"})
+        key = username.lower()
+        now = _now()
+        retry = _login_gate(key, now)
+        if retry:
+            return self._send(429, {"error": "too many failed logins", "retry_after": retry},
+                              extra={"Retry-After": str(retry)})
+        try:
+            users = load_users(USERS_FILE) if USERS_FILE else {}
+        except Exception:
+            users = {}   # unreadable/malformed users file fails closed
+        if not verify_password(username, password, users):
+            _record_login_failure(key, now)
+            return self._send(401, {"error": "invalid username or password"})
+        _clear_login_failures(key)
+        sid = secrets.token_urlsafe(18)
+        with LOCK:
+            AUTH_SESSIONS[sid] = {"user": username, "expires": _now() + SESSION_TTL}
+        extra = {"Set-Cookie": f"{AUTH_COOKIE}={sid}; Path=/; HttpOnly; "
+                               f"SameSite=Lax; Max-Age={SESSION_TTL}"}
+        return self._send(200, {"ok": True, "user": username}, extra=extra)
+
+    def _logout(self):
+        """Invalidate the login session server-side and drop its DB session."""
+        auth_sid = self._cookie(AUTH_COOKIE)
+        with LOCK:
+            AUTH_SESSIONS.pop(auth_sid, None)
+        db_sid, _ = self._cookie_sid()
+        with LOCK:
+            sess = SESSIONS.pop(db_sid, None)
+        if sess:
+            sess.close()
+        expire = "Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+        return self._send(200, {"ok": True}, extra=[
+            ("Set-Cookie", f"{AUTH_COOKIE}=; {expire}"),
+            ("Set-Cookie", f"{SESSION_COOKIE}=; {expire}"),
+        ])
 
     def _graphs(self):
         _, sess, _ = self._session(create=False)
@@ -495,6 +686,13 @@ def main():
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
     print(f"AGEViz {APP_VERSION} listening on :{port} (auto-connect={'yes' if AUTO_CONNECT else 'no'})", flush=True)
+    if not USERS_FILE:
+        print("auth: no AGEV_USERS_FILE set — nobody can log in", flush=True)
+    else:
+        try:
+            print(f"auth: {len(load_users(USERS_FILE))} user(s) from {USERS_FILE}", flush=True)
+        except Exception as e:
+            print(f"auth: users file unreadable ({type(e).__name__}) — login fails closed", flush=True)
     try:
         srv.serve_forever()
     finally:

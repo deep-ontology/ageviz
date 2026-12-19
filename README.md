@@ -73,6 +73,39 @@ docker run -p 8000:8000 \
 | `AGEV_HOST` / `AGEV_PORT` | default database host/port |
 | `AGEV_DB` / `AGEV_USER` / `AGEV_PASSWORD` | default credentials |
 | `AGEV_GRAPH` | default graph |
+| `AGEV_USERS_FILE` | path to the JSON users file (see below); required to log in |
+| `AGEV_SESSION_TTL` | login session lifetime in seconds (default `28800` = 8 h) |
+
+### Login & sessions (DAT-622)
+
+The viewer is gated: every route except `/healthz` and the login page requires a
+signed-in session. Unauthenticated browsers get a login page; `/api/*` answers
+401. Sessions are server-side (`AUTH_SESSIONS` with an absolute expiry) behind an
+HttpOnly `agev_auth` cookie, and `Sign out`/`POST /api/logout` invalidates the
+session on the server — clearing the cookie alone is not enough. Failed logins
+rate-limit per username: after 5 failures the account locks for 30 s, doubling
+per extra failure up to 15 min.
+
+Users come from a JSON file whose path you provide via `AGEV_USERS_FILE` — keep
+it outside the repo (a mounted secret). Passwords are stored only as argon2 or
+bcrypt hashes, never plaintext:
+
+```json
+{
+  "users": [
+    {"username": "you", "password_hash": "$argon2id$..."},
+    {"username": "ci-bot", "password_hash": "$2b$12$..."}
+  ]
+}
+```
+
+```bash
+# generate a hash
+python -c "from argon2 import PasswordHasher; print(PasswordHasher().hash('your-password'))"
+# or: python -c "import bcrypt; print(bcrypt.hashpw(b'your-password', bcrypt.gensalt()).decode())"
+```
+
+Without `AGEV_USERS_FILE` nobody can log in (fails closed).
 
 When `AGEV_HOST` and `AGEV_USER` are set, the UI auto-connects and the password field can stay empty.
 
