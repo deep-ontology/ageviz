@@ -218,6 +218,9 @@ class TestProfileValidation(VaultTestCase):
 
 class TestConnectionEndpoints(VaultTestCase):
     def test_auth_gate_on_every_endpoint(self):
+        # Gate-on mode (AGEV_USERS_FILE configured): every endpoint 401s
+        # without a login session. In open mode (#21) the gate passes by
+        # design, so pin AUTH_ENABLED explicitly here.
         cases = [
             ("GET /api/connections", "/api/connections", "GET"),
             ("POST /api/connections", "/api/connections", "POST"),
@@ -229,10 +232,11 @@ class TestConnectionEndpoints(VaultTestCase):
             for label, path, _method in cases:
                 with self.subTest(endpoint=label):
                     app.AUTH_SESSIONS.pop(AUTH_SID, None)   # no login session
-                    h = _auth_handler(path=path, body=dict(PROFILE))
-                    getattr(h, {"GET": "do_GET", "POST": "do_POST",
-                                "DELETE": "do_DELETE"}[_method])()
-                    self.assertEqual(h.sent[0][0], 401)
+                    with mock.patch.object(app, "AUTH_ENABLED", True):
+                        h = _auth_handler(path=path, body=dict(PROFILE))
+                        getattr(h, {"GET": "do_GET", "POST": "do_POST",
+                                    "DELETE": "do_DELETE"}[_method])()
+                        self.assertEqual(h.sent[0][0], 401)
 
     def test_named_test_endpoint_with_fake_db(self):
         with vault_env():
