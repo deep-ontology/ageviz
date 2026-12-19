@@ -42,7 +42,8 @@
   .examples{display:flex;flex-direction:column;gap:4px}
   .examples button{text-align:left;font-size:12px;padding:4px 7px;background:#131d28}
   .examples button:hover{background:#1c2a39}
-  section.view{flex:1;display:flex;flex-direction:column;min-width:0}
+  section.view{flex:1;display:flex;flex-direction:column;min-width:0;position:relative}
+  #graph-banner{position:absolute;left:50%;transform:translateX(-50%);bottom:40px;background:#161f2bdd;border:1px solid #e0b848;color:#e0b848;border-radius:8px;padding:5px 12px;font-size:12px;z-index:15;pointer-events:none;backdrop-filter:blur(4px)}
   .toolbar{display:flex;gap:8px;align-items:center;padding:7px 12px;border-bottom:1px solid var(--line);background:var(--panel)}
   .tabs{display:flex;gap:4px}
   .tabs button{border-radius:6px 6px 0 0;border-bottom:none}
@@ -127,6 +128,7 @@
       <div id="cy"></div>
       <div id="tablewrap"><table><thead><tr id="thead"></tr></thead><tbody id="tbody"></tbody></table></div>
       <div id="status"><span id="s-conn">not connected</span><span id="s-rows"></span><span id="s-time"></span><span class="err" id="s-err"></span></div>
+      <div id="graph-banner" style="display:none"></div>
     </section>
   </main>
 </div>
@@ -194,7 +196,7 @@ function rO(g,t,A,e){if("a"===A&&!e)throw new TypeError("Private accessor was de
   "use strict";
   var state = {nodes:[], edges:[], allNodes:[], allEdges:[], net:null, nodeDS:null, edgeDS:null,
                posCache:{}, hiddenLabels:{}, highlight:null, pathFrom:null, filter:"",
-               sqlMode:false, graph:"", connected:false};
+               sqlMode:false, graph:"", connected:false, caps:{node:500, edge:500}};
   var $ = function(id){ return document.getElementById(id); };
   var LABEL_STYLE = {
     PROBLEM:{shape:"dot",color:"#4a90d9",size:20},
@@ -251,7 +253,9 @@ function rO(g,t,A,e){if("a"===A&&!e)throw new TypeError("Private accessor was de
     $("hint").textContent = "running…";
     post("/api/query",{query:q, mode: state.sqlMode?"sql":"cypher", graph:state.graph})
       .then(function(j){
-        $("s-rows").textContent = j.rowCount + " rows";
+        $("s-rows").textContent = j.truncated
+          ? j.rowCount + " of " + j.totalRows + " rows (server cap " + j.rowLimit + ")"
+          : j.rowCount + " rows";
         $("s-time").textContent = " · " + j.ms + " ms";
         $("hint").textContent = j.sql ? j.sql.slice(0,90) : "";
         render(j.rows||[], j.columns||[]);
@@ -300,8 +304,8 @@ function rO(g,t,A,e){if("a"===A&&!e)throw new TypeError("Private accessor was de
     return v.length>36 ? v.slice(0,35)+"…" : v;
   }
 
-  function build(rows){
-    var nodes = {}, edges = [], seen = {};
+  function build(rows, caps){
+    var nodes = {}, edges = [], seen = {}, totalNodes = 0, totalEdges = 0;
     function collect(cell){
       if(!cell) return;
       if(Array.isArray(cell)){ cell.forEach(collect); return; }   // path
@@ -310,11 +314,14 @@ function rO(g,t,A,e){if("a"===A&&!e)throw new TypeError("Private accessor was de
       var isEdge = (cell.start_id !== undefined && cell.end_id !== undefined);
       if(isEdge){
         var key = cell.id + ":" + cell.start_id + "->" + cell.end_id;
-        if(!seen["e"+key]){ seen["e"+key]=1; edges.push({from:cell.start_id,to:cell.end_id,
-          label:props.outcome||"", etype:cell.label, title:cell.label+(props.outcome?(" · "+props.outcome):""),
-          properties:props}); }
+        if(!seen["e"+key]){ seen["e"+key]=1; totalEdges++;
+          if(edges.length < caps.edge){ edges.push({from:cell.start_id,to:cell.end_id,
+            label:props.outcome||"", etype:cell.label, title:cell.label+(props.outcome?(" · "+props.outcome):""),
+            properties:props}); } }
       } else {
         if(!nodes[cell.id]){
+          totalNodes++;
+          if(Object.keys(nodes).length >= caps.node) return;   // draw-cap: keep counting, stop drawing
           var st = LABEL_STYLE[cell.label] || colorOf(cell.label);
           nodes[cell.id] = {id:cell.id, label:keyOf(cell.label,props,cell.id), shape:st.shape,
             size:st.size, col:st.color, txt:textColorFor(st.color),
@@ -324,7 +331,8 @@ function rO(g,t,A,e){if("a"===A&&!e)throw new TypeError("Private accessor was de
       }
     }
     rows.forEach(function(row){ for(var k in row) collect(row[k]); });
-    return {nodes:Object.keys(nodes).map(function(k){return nodes[k];}), edges:edges};
+    return {nodes:Object.keys(nodes).map(function(k){return nodes[k];}), edges:edges,
+            totalNodes:totalNodes, totalEdges:totalEdges};
   }
 
   function buildLegend(nodes){
@@ -341,7 +349,12 @@ function rO(g,t,A,e){if("a"===A&&!e)throw new TypeError("Private accessor was de
   }
 
   function render(rows, columns){
-    var g = build(rows);
+    var g = build(rows, state.caps);
+    var banner = $("graph-banner"), msgs = [];
+    if(g.totalNodes > g.nodes.length) msgs.push("showing "+g.nodes.length+" of "+g.totalNodes+" nodes");
+    if(g.totalEdges > g.edges.length) msgs.push("showing "+g.edges.length+" of "+g.totalEdges+" edges");
+    banner.textContent = msgs.length ? msgs.join(" · ")+" — refine the query to see more" : "";
+    banner.style.display = msgs.length ? "block" : "none";
     state.nodes = g.nodes; state.edges = g.edges;
     state.allNodes = g.nodes; state.allEdges = g.edges;
     state.highlight = null; state.pathFrom = null;  // fresh query resets the view
@@ -623,6 +636,9 @@ function rO(g,t,A,e){if("a"===A&&!e)throw new TypeError("Private accessor was de
   });
 
   tab("graph");
+  fetch("/api/meta").then(function(r){return r.json();}).then(function(m){
+    if(m.caps){ state.caps = {node:m.caps.graph_node_cap||500, edge:m.caps.graph_edge_cap||500}; }
+  }).catch(function(){});
   fetch("/api/config").then(function(r){ return r.status===401 ? {auto:false} : r.json(); }).then(function(c){
     if(c.auto){
       state.serverCfg = c;
