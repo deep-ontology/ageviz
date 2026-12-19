@@ -62,6 +62,10 @@
   #detail pre{margin:0;white-space:pre-wrap;font-size:11.5px;color:#cfdbe8}
   #detail .close{position:absolute;right:8px;top:6px;background:none;border:none;color:var(--muted);font-size:16px}
   #legend{position:absolute;left:356px;bottom:44px;background:#111a24cc;border:1px solid var(--line);border-radius:8px;padding:7px 10px;font-size:11.5px;display:flex;gap:14px;flex-wrap:wrap;backdrop-filter:blur(4px)}
+  #legend .chip{cursor:pointer;user-select:none;border-radius:5px}
+  #legend .chip:hover{background:#223246}
+  #legend .chip.off{opacity:.35;text-decoration:line-through}
+  #q-filter{width:190px}
   .dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:5px;vertical-align:middle}
   .dia{display:inline-block;width:8px;height:8px;background:var(--hyp);transform:rotate(45deg);margin-right:6px}
   .line{display:inline-block;width:16px;height:0;border-top:2px solid var(--ok);margin-right:5px;vertical-align:middle}
@@ -114,6 +118,8 @@
           <button id="tab-graph" class="active">Graph</button>
           <button id="tab-table">Table</button>
         </div>
+        <input id="q-filter" placeholder="filter nodes (name / property)" title="dims nodes whose label or properties do not match">
+        <button id="btn-clearview" class="muted" title="clear search, label filters and path highlighting">reset view</button>
         <div class="spacer"></div>
         <span class="muted" id="hint">connect, then run a query</span>
       </div>
@@ -136,7 +142,9 @@
 <script>
 (function(){
   "use strict";
-  var state = {nodes:[], edges:[], net:null, sqlMode:false, graph:"", connected:false};
+  var state = {nodes:[], edges:[], allNodes:[], allEdges:[], net:null, nodeDS:null, edgeDS:null,
+               posCache:{}, hiddenLabels:{}, highlight:null, pathFrom:null, filter:"",
+               sqlMode:false, graph:"", connected:false};
   var $ = function(id){ return document.getElementById(id); };
   var LABEL_STYLE = {
     PROBLEM:{shape:"dot",color:"#4a90d9",size:20},
@@ -256,8 +264,7 @@
         if(!nodes[cell.id]){
           var st = LABEL_STYLE[cell.label] || colorOf(cell.label);
           nodes[cell.id] = {id:cell.id, label:keyOf(cell.label,props,cell.id), shape:st.shape,
-            size:st.size, color:{background:st.color,border:"#0b1119"},
-            font:{color:textColorFor(st.color)},
+            size:st.size, col:st.color, txt:textColorFor(st.color),
             title:cell.label+"\n"+JSON.stringify(props,null,1).slice(0,300),
             properties:props, nlabel:cell.label};
         }
@@ -267,14 +274,15 @@
     return {nodes:Object.keys(nodes).map(function(k){return nodes[k];}), edges:edges};
   }
 
-  function updateLegend(nodes){
+  function buildLegend(nodes){
     if(!nodes || !nodes.length) return;
     var counts={};
     nodes.forEach(function(n){ var k=n.nlabel||"?"; counts[k]=(counts[k]||0)+1; });
     var keys=Object.keys(counts).sort(function(a,b){ return counts[b]-counts[a] || (a<b?-1:1); }).slice(0,14);
     var items=keys.map(function(k){
       var col=(LABEL_STYLE[k]||colorOf(k)).color;
-      return '<span title="'+counts[k]+' nodes"><i class="sw" style="background:'+col+'"></i>'+k+' '+counts[k]+'</span>';
+      var cls = "chip" + (state.hiddenLabels[k] ? " off" : "");
+      return '<span class="'+cls+'" data-label="'+encodeURIComponent(k)+'" title="click to hide/show '+k+' ('+counts[k]+' nodes)"><i class="sw" style="background:'+col+'"></i>'+k+' '+counts[k]+'</span>';
     });
     $("legend").innerHTML=items.join("")+'<span><i class="line"></i>edge</span>';
   }
@@ -282,32 +290,203 @@
   function render(rows, columns){
     var g = build(rows);
     state.nodes = g.nodes; state.edges = g.edges;
-    updateLegend(g.nodes);
+    state.allNodes = g.nodes; state.allEdges = g.edges;
+    state.highlight = null; state.pathFrom = null;  // fresh query resets the view
+    buildLegend(g.nodes);
+    drawNet();
+    applyView();
+    $("hint").textContent = g.nodes.length+" nodes · "+g.edges.length+" edges";
+    renderTable(rows, columns);
+  }
+
+  // DAT-526: navigation, filters and path highlighting.
+  //
+  //   - legend chips toggle node visibility per label
+  //   - the toolbar filter dims nodes whose label/properties don't match
+  //   - click a node: highlight it + its neighbours, dim the rest
+  //   - shift-click a second node: highlight the shortest path between the two
+  //   - double-click: zoom to a node; Esc / click empty space: reset
+  //
+  // A fresh query resets all of it. Dimming recolours instead of using
+  // per-node opacity: the vendored vis-network 9.1.2 predates nodes.opacity.
+  // Nodes are added/removed from the live DataSets (not rebuilt) so physics
+  // positions survive filter toggles; positions are cached before removal.
+
+  function nodeMatches(n, q){
+    var hay = (n.nlabel + "\n" + n.label + "\n" + JSON.stringify(n.properties||{})).toLowerCase();
+    return hay.indexOf(q) !== -1;
+  }
+
+  function styledNode(n, st){
+    var o = {id:String(n.id), label:n.label, shape:n.shape, size:n.size, title:n.title};
+    if(st === "dim"){
+      o.color = {background:"#16202c", border:"#2a3848"};
+      o.font = {color:"#44536a", size:11};
+      o.borderWidth = 1;
+    } else {
+      o.color = {background:n.col, border: st==="hi" ? "#4aa3df" : "#0b1119"};
+      o.font = {color:n.txt, size:11};
+      o.borderWidth = st==="hi" ? 2.5 : 1.5;
+    }
+    return o;
+  }
+
+  function styledEdge(e, i, st){
+    var base = e.etype==="MUTATED_FROM" ? "#c9962c" : "#2a7f7f";
+    var o = {id:String(i), from:e.from, to:e.to, label:e.label, title:e.title,
+             arrows:{to:{enabled:true,scaleFactor:0.7}}, smooth:{type:"continuous"}};
+    if(e.etype==="MUTATED_FROM") o.dashes = true;
+    if(st === "dim"){ o.color = {color:base, opacity:0.08}; o.font = {color:"#2b394c", size:10}; }
+    else if(st === "hi"){ o.color = {color:"#4aa3df", opacity:1}; o.width = 3; o.font = {color:"#9fc3e8", size:10}; }
+    else { o.color = {color:base, opacity:0.75}; o.font = {color:"#b9c8d8", size:10}; }
+    return o;
+  }
+
+  function focusHighlight(id){
+    id = String(id);
+    var nodes={}, edges={};
+    nodes[id]=1;
+    state.allEdges.forEach(function(e,i){
+      if(String(e.from)===id || String(e.to)===id){
+        nodes[String(e.from)]=1; nodes[String(e.to)]=1; edges[String(i)]=1;
+      }
+    });
+    return {nodes:nodes, edges:edges};
+  }
+
+  function shortestPath(src, dst){
+    // Undirected BFS over the edges currently in the graph. Returns
+    // {nodes:{id:1,...}, edges:{edgeIndex:1,...}} or null when unreachable.
+    src = String(src); dst = String(dst);
+    if(src === dst){ var o={}; o[src]=1; return {nodes:o, edges:{}}; }
+    var adj = {};
+    state.allEdges.forEach(function(e,i){
+      var a=String(e.from), b=String(e.to);
+      (adj[a] = adj[a] || []).push({to:b, i:i});
+      (adj[b] = adj[b] || []).push({to:a, i:i});
+    });
+    var prev = {}; prev[src] = null;
+    var queue = [src];
+    while(queue.length){
+      var cur = queue.shift();
+      if(cur === dst) break;
+      (adj[cur] || []).forEach(function(nbr){
+        if(!(nbr.to in prev)){ prev[nbr.to] = {node:cur, edge:nbr.i}; queue.push(nbr.to); }
+      });
+    }
+    if(!(dst in prev)) return null;
+    var nodes={}, edges={}, cur=dst;
+    nodes[src]=1;
+    while(cur !== src){ nodes[cur]=1; edges[String(prev[cur].edge)]=1; cur = prev[cur].node; }
+    return {nodes:nodes, edges:edges};
+  }
+
+  function drawNet(){
     if(state.net){ state.net.destroy(); state.net=null; }
-    var edgeOpts = {
-      arrows:{to:{enabled:true,scaleFactor:0.7}},
-      color:{color:"#2a7f7f", highlight:"#7fd4d4", opacity:0.75},
-      smooth:{type:"continuous"}, font:{color:"#b9c8d8",size:10}
-    };
-    var data = {nodes:new vis.DataSet(g.nodes), edges:new vis.DataSet(g.edges.map(function(e){
-      var o = Object.assign({},edgeOpts);
-      if(e.etype==="MUTATED_FROM"){ o.color={color:"#c9962c",opacity:0.95}; o.dashes=true; }
-      return Object.assign({},e,o);
-    }))};
-    state.net = new vis.Network($("cy"), data, {
+    state.nodeDS = new vis.DataSet([]);
+    state.edgeDS = new vis.DataSet([]);
+    state.posCache = {};
+    state.net = new vis.Network($("cy"), {nodes:state.nodeDS, edges:state.edgeDS}, {
       nodes:{borderWidth:1.5, font:{color:"#dfe9f5",size:11}},
       physics:{stabilization:{iterations:220}, barnesHut:{gravitationalConstant:-9000, springLength:140}},
       interaction:{hover:true, tooltipDelay:120, multiselect:false}
     });
-    state.net.on("click", function(p){
-      if(!p.nodes.length){ $("detail").style.display="none"; return; }
-      var n = state.net.body.data.nodes.get(p.nodes[0]);
-      $("d-title").textContent = n.nlabel + " · " + n.label;
-      $("d-body").textContent = JSON.stringify(n.properties,null,2);
-      $("detail").style.display="block";
+    state.net.on("click", onNetClick);
+    state.net.on("doubleClick", function(p){
+      if(p.nodes.length){ state.net.focus(p.nodes[0], {scale:1.2, animation:true}); }
     });
-    $("hint").textContent = g.nodes.length+" nodes · "+g.edges.length+" edges";
-    renderTable(rows, columns);
+  }
+
+  function applyView(){
+    if(!state.net) return;
+    state.net.unselectAll();  // native selection styling would fight the dim/highlight styles
+    var q = state.filter.trim().toLowerCase();
+    var hi = state.highlight;
+    var modes = {}, wantNodes = {}, wantEdges = {};
+    state.allNodes.forEach(function(n){
+      if(state.hiddenLabels[n.nlabel]) return;
+      var st = "normal";
+      if(hi){ st = hi.nodes[String(n.id)] ? "hi" : "dim"; }
+      else if(q && !nodeMatches(n, q)){ st = "dim"; }
+      modes[String(n.id)] = st;
+      wantNodes[String(n.id)] = styledNode(n, st);
+    });
+    state.allEdges.forEach(function(e,i){
+      if(!(String(e.from) in modes) || !(String(e.to) in modes)) return;
+      var st = "normal";
+      if(hi){ if(!hi.edges[String(i)]) return; st = "hi"; }
+      else if(modes[String(e.from)]==="dim" || modes[String(e.to)]==="dim"){ st = "dim"; }
+      wantEdges[String(i)] = styledEdge(e, i, st);
+    });
+    var pos = state.net.getPositions();
+    for(var pid in pos){ state.posCache[pid] = pos[pid]; }
+    state.nodeDS.getIds().forEach(function(id){
+      if(!(id in wantNodes)) state.nodeDS.remove(id);
+    });
+    state.edgeDS.getIds().forEach(function(id){
+      if(!(id in wantEdges)) state.edgeDS.remove(id);
+    });
+    Object.keys(wantNodes).forEach(function(id){
+      var w = wantNodes[id];
+      if(state.nodeDS.get(id)){ state.nodeDS.update(w); }
+      else {
+        var c = state.posCache[id];
+        if(c){ w.x = c.x; w.y = c.y; }
+        state.nodeDS.add(w);
+      }
+    });
+    Object.keys(wantEdges).forEach(function(i){
+      var w = wantEdges[i];
+      if(state.edgeDS.get(i)){ state.edgeDS.update(w); } else { state.edgeDS.add(w); }
+    });
+  }
+
+  function showDetail(id){
+    id = String(id);
+    var n = null;
+    for(var i=0;i<state.allNodes.length;i++){
+      if(String(state.allNodes[i].id)===id){ n = state.allNodes[i]; break; }
+    }
+    if(!n) return;
+    $("d-title").textContent = n.nlabel + " · " + n.label;
+    $("d-body").textContent = JSON.stringify(n.properties,null,2);
+    $("detail").style.display="block";
+  }
+
+  function clearView(){
+    state.highlight = null; state.pathFrom = null;
+    $("hint").textContent = state.allNodes.length + " nodes · " + state.allEdges.length + " edges";
+    applyView();
+  }
+
+  function onNetClick(p){
+    if(!p.nodes.length){
+      clearView();
+      $("detail").style.display="none";
+      return;
+    }
+    var id = p.nodes[0];
+    // p.event is the hammer event: the DOM event is on .srcEvent (vis-network 9.x)
+    var ev = p.event || {};
+    var shift = ev.shiftKey === true || !!(ev.srcEvent && ev.srcEvent.shiftKey === true);
+    if(shift && state.pathFrom !== null && state.pathFrom !== String(id)){
+      var path = shortestPath(state.pathFrom, id);
+      state.pathFrom = null;
+      if(path){
+        state.highlight = path;
+        $("hint").textContent = "path: " + Object.keys(path.nodes).length + " nodes · " +
+          Object.keys(path.edges).length + " edges (Esc to clear)";
+      } else {
+        state.highlight = focusHighlight(id);
+        $("hint").textContent = "no path found — showing neighbourhood of second node (Esc to clear)";
+      }
+    } else {
+      state.pathFrom = String(id);
+      state.highlight = focusHighlight(id);
+      $("hint").textContent = "click: neighbourhood · shift-click another node: path · Esc: clear";
+    }
+    showDetail(id);
+    applyView();
   }
 
   function renderTable(rows, columns){
@@ -359,6 +538,26 @@
     var a=document.createElement("a"); a.download="ageviz-graph.png";
     a.href=canvas.toDataURL("image/png"); a.click();
   };
+  // DAT-526: filters and view reset wiring.
+  $("legend").onclick = function(ev){
+    var el = ev.target && ev.target.closest ? ev.target.closest(".chip") : null;
+    if(!el) return;
+    var lab = decodeURIComponent(el.getAttribute("data-label"));
+    if(state.hiddenLabels[lab]){ delete state.hiddenLabels[lab]; } else { state.hiddenLabels[lab] = 1; }
+    buildLegend(state.allNodes);
+    applyView();
+  };
+  $("q-filter").oninput = function(){ state.filter = this.value; applyView(); };
+  $("btn-clearview").onclick = function(){
+    state.filter = ""; $("q-filter").value = "";
+    state.hiddenLabels = {};
+    clearView();
+    buildLegend(state.allNodes);
+    applyView();
+  };
+  document.addEventListener("keydown", function(e){
+    if(e.key === "Escape"){ clearView(); $("detail").style.display = "none"; }
+  });
   document.querySelectorAll(".examples button").forEach(function(b){
     b.onclick = function(){ $("query").value = b.getAttribute("data-q"); run(); };
   });
