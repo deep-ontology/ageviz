@@ -1,0 +1,10 @@
+# Dev overlay: NodePort exposure for quick cluster testing and a settable DB
+# password (create the secret yourself instead of the base placeholder).
+resources:
+  - ../../base
+
+patches:
+  - path: ageviz-service-nodeport.yaml
+    target:
+      kind: Service
+      name: ageviz
