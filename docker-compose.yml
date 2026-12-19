@@ -15,6 +15,8 @@ services:
       AGEV_USER: ${AGEV_USER:-}
       AGEV_PASSWORD: ${AGEV_PASSWORD:-}
       AGEV_GRAPH: ${AGEV_GRAPH:-}
+      AGEV_USERS_FILE: ${AGEV_USERS_FILE:-}
+      AGEV_SESSION_TTL: ${AGEV_SESSION_TTL:-28800}
     restart: unless-stopped
 
   # Minimal Apache AGE database for trying the viewer out.
