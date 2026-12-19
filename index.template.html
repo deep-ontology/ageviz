@@ -687,6 +687,7 @@
       state.vision = m.vision;
       $("btn-colours").style.display = "";
     }
+    if(m.auth === false){ $("btn-logout").style.display = "none"; }
   }).catch(function(){});
   fetch("/api/config").then(function(r){ return r.status===401 ? {auto:false} : r.json(); }).then(function(c){
     if(c.auto){

@@ -96,7 +96,11 @@ class _AuthEnv(unittest.TestCase):
         app.LOGIN_FAILS.clear()
         app.SESSIONS.clear()
         self.clock = _Clock()
-        self._patches = [mock.patch.object(app, "_now", self.clock)]
+        self._patches = [mock.patch.object(app, "_now", self.clock),
+                         # The gate tests exercise login-gated behaviour: force
+                         # gate-on. Open mode (AGEV_AUTH_ENABLED=0) is covered
+                         # by TestOpenMode below.
+                         mock.patch.object(app, "AUTH_ENABLED", True)]
         for p in self._patches:
             p.start()
             self.addCleanup(p.stop)
@@ -462,6 +466,41 @@ class TestLoginRateLimit(_AuthEnv):
         # the counter stops once the lockout is on (429s are answered by the
         # gate, not by counting), but the lockout did engage
         self.assertGreaterEqual(app.LOGIN_FAILS["alice"]["fails"], app.LOGIN_MAX_FAILS)
+
+
+class TestOpenMode(unittest.TestCase):
+    """AGEV_AUTH_ENABLED=0: no login, no user/pass — every route serves."""
+
+    def setUp(self):
+        app.AUTH_SESSIONS.clear()
+        self._p = mock.patch.object(app, "AUTH_ENABLED", False)
+        self._p.start()
+        self.addCleanup(self._p.stop)
+
+    def test_open_mode_auth_flag_in_meta(self):
+        h = _handler("/api/meta")
+        app.Handler.do_GET(h)
+        self.assertEqual(h.sent[0]["code"], 200)
+        self.assertIs(h.sent[0]["body"]["auth"], False)
+
+    def test_open_mode_serves_index_without_login(self):
+        h = _handler("/")
+        app.Handler.do_GET(h)
+        self.assertEqual(h.sent[0]["code"], 200)
+
+    def test_open_mode_query_needs_no_session(self):
+        h = _handler("/api/query")
+        app.Handler.do_GET(h)
+        # Gate passes (no 401); the route proceeds to its normal no-session
+        # handling rather than being refused as unauthenticated.
+        self.assertNotEqual(h.sent[0]["code"], 401)
+
+    def test_open_mode_login_is_disabled(self):
+        h = _handler("/api/login")
+        h._body = lambda: {"username": "ibrahim", "password": "x"}
+        app.Handler.do_POST(h)
+        self.assertEqual(h.sent[0]["code"], 400)
+        self.assertIn("disabled", str(h.sent[0]["body"]))
 
 
 if __name__ == "__main__":
