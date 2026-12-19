@@ -95,6 +95,11 @@
   .cd-field>b{font-size:9.5px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
   .cd-field input{width:100%}
   #cd-result{flex:1;font-size:11.5px;text-align:right;word-break:break-word}
+  /* DAT-635: AI query helper dialog */
+  #ai-dialog{position:fixed;inset:0;background:#000a;z-index:40;display:none;align-items:center;justify-content:center}
+  #ai-dialog .cd-box{background:#111a24;border:1px solid var(--line);border-radius:10px;padding:14px;width:460px;max-width:92vw;box-shadow:0 10px 30px #0008}
+  #ai-dialog textarea{width:100%;font:inherit;color:var(--ink);background:#0d141d;border:1px solid var(--line);border-radius:6px;padding:7px 9px;resize:vertical}
+  #ai-suggestion{margin:8px 0 0;padding:8px;background:#0d141d;border:1px solid var(--line);border-radius:6px;white-space:pre-wrap;font-size:12px;color:#cfdbe8;max-height:180px;overflow:auto}
   .hidden{display:none!important}
   @media (max-width:820px){aside{width:100%;min-width:0;border-right:none;border-bottom:1px solid var(--line)}main{flex-direction:column}#legend{left:12px;bottom:40px}}
 </style>
@@ -131,6 +136,7 @@
       <div class="row">
         <span class="muted">Cypher</span>
         <span class="spacer"></span>
+        <button id="btn-ai" class="muted" style="display:none" title="ask the configured AI model for a query suggestion (never auto-runs)">AI</button>
         <button id="btn-sqlmode" class="muted" title="toggle raw SQL mode (paste SELECT ... FROM cypher(...))">SQL mode: off</button>
       </div>
       <textarea id="query" spellcheck="false">MATCH (a)-[e]->(b) RETURN a, e, b LIMIT 200</textarea>
@@ -191,6 +197,17 @@
       <button id="cd-delete" style="display:none">Delete</button>
       <span id="cd-result" class="muted"></span>
     </div>
+  </div>
+</div>
+
+<div id="ai-dialog">
+  <div class="cd-box">
+    <div class="row" style="margin-bottom:8px"><b style="color:var(--accent)">Ask the AI</b><span class="spacer"></span><button id="ai-close" class="muted" title="discard" style="background:none;border:none;font-size:16px">×</button></div>
+    <div class="muted" style="font-size:11.5px;margin-bottom:4px">Describe the query you want. Only schema facts (labels, edge types, counts) are sent — never your row data. The suggestion is never run automatically.</div>
+    <label class="cd-field"><b>Ask</b><textarea id="ai-ask" rows="3" spellcheck="false" placeholder="e.g. two-hop neighbourhood of the biggest label"></textarea></label>
+    <div class="row" style="margin-top:10px"><button id="ai-go" class="primary">Ask</button><span id="ai-result" class="muted"></span></div>
+    <pre id="ai-suggestion" style="display:none"></pre>
+    <div class="row" style="margin-top:10px"><button id="ai-insert" class="primary" style="display:none" title="put the suggestion into the query editor (does not run it)">Insert into editor</button></div>
   </div>
 </div>
 
@@ -466,6 +483,52 @@
       connect(false);
     }).catch(function(e){ connFail(e.message); });
   }
+
+  // --- AI query helper (DAT-635) -------------------------------------------
+  // Server-configured OpenAI-compatible endpoint.  The button only appears
+  // when /api/meta reports ai.available.  The ask goes to /api/ai/query with
+  // {ask, graph, sqlMode}; the server adds schema facts (never row data) and
+  // returns a suggested query which is shown for review — inserting into the
+  // editor NEVER runs it.
+  var ai = {last: ""};
+  function openAiDialog(prefill){
+    $("ai-ask").value = prefill || "";
+    $("ai-suggestion").style.display = "none";
+    $("ai-suggestion").textContent = "";
+    $("ai-insert").style.display = "none";
+    $("ai-result").textContent = "";
+    $("ai-dialog").style.display = "flex";
+    if(prefill){ aiAsk(); } else { $("ai-ask").focus(); }
+  }
+  function closeAiDialog(){ $("ai-dialog").style.display = "none"; }
+  function aiAsk(){
+    var ask = $("ai-ask").value.trim();
+    if(!ask){ $("ai-result").textContent = "describe what you want first"; return; }
+    $("ai-result").textContent = "thinking…";
+    $("ai-suggestion").style.display = "none";
+    $("ai-insert").style.display = "none";
+    post("/api/ai/query", {ask: ask, graph: state.graph, sqlMode: state.sqlMode})
+      .then(function(j){
+        ai.last = j.query || "";
+        $("ai-result").textContent = "";
+        $("ai-suggestion").textContent = ai.last;
+        $("ai-suggestion").style.display = ai.last ? "block" : "none";
+        $("ai-insert").style.display = ai.last ? "" : "none";
+      })
+      .catch(function(e){ $("ai-result").textContent = e.message; });
+  }
+  $("btn-ai").onclick = function(){ openAiDialog(""); };
+  $("ai-go").onclick = aiAsk;
+  $("ai-close").onclick = closeAiDialog;
+  $("ai-dialog").onclick = function(ev){ if(ev.target === this){ closeAiDialog(); } };
+  $("ai-insert").onclick = function(){
+    if(!ai.last) return;
+    $("query").value = ai.last;   // suggestion only — running is always explicit
+    $("ai-ask").value = "";
+    ai.last = "";
+    closeAiDialog();
+    $("query").focus();
+  };
   var pendingColours=null;
   function showPaletteAdvice(labels, after){
     var rows=labels.filter(function(l){ return after[l.label]; });
@@ -900,6 +963,7 @@
   document.addEventListener("keydown", function(e){
     if(e.key === "Escape"){
       if($("conn-dialog").style.display === "flex"){ closeConnDialog(); return; }
+      if($("ai-dialog").style.display === "flex"){ closeAiDialog(); return; }
       clearView(); $("detail").style.display = "none";
     }
   });
@@ -923,6 +987,7 @@
       state.vision = m.vision;
       $("btn-colours").style.display = "";
     }
+    if(m.ai && m.ai.available){ $("btn-ai").style.display = ""; }  // DAT-635
     if(m.auth === false){ $("btn-logout").style.display = "none"; }
   }).catch(function(){});
   fetch("/api/config").then(function(r){ return r.status===401 ? {auto:false} : r.json(); }).then(function(c){
