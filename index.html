@@ -248,7 +248,7 @@ function rO(g,t,A,e){if("a"===A&&!e)throw new TypeError("Private accessor was de
 (function(){
   "use strict";
   var state = {nodes:[], edges:[], allNodes:[], allEdges:[], net:null, nodeDS:null, edgeDS:null,
-               posCache:{}, hiddenLabels:{}, highlight:null, pathFrom:null, filter:"",
+               posCache:{}, hiddenLabels:{}, hiddenEdges:{}, highlight:null, pathFrom:null, filter:"",
                sqlMode:false, graph:"", connected:false, caps:{node:500, edge:500},
                user:"", vision:null, lastRows:null, lastColumns:[]};
   var $ = function(id){ return document.getElementById(id); };
@@ -553,7 +553,8 @@ function rO(g,t,A,e){if("a"===A&&!e)throw new TypeError("Private accessor was de
         var key = cell.id + ":" + cell.start_id + "->" + cell.end_id;
         if(!seen["e"+key]){ seen["e"+key]=1; totalEdges++;
           if(edges.length < caps.edge){ edges.push({from:cell.start_id,to:cell.end_id,
-            label:props.outcome||"", etype:cell.label, title:cell.label+(props.outcome?(" · "+props.outcome):""),
+            label:cell.label+(props.outcome?(" · "+props.outcome):""),
+            etype:cell.label, title:cell.label+"\n"+JSON.stringify(props,null,1).slice(0,300),
             properties:props}); } }
       } else {
         if(!nodes[cell.id]){
@@ -572,7 +573,7 @@ function rO(g,t,A,e){if("a"===A&&!e)throw new TypeError("Private accessor was de
             totalNodes:totalNodes, totalEdges:totalEdges};
   }
 
-  function buildLegend(nodes){
+  function buildLegend(nodes, edges){
     if(!nodes || !nodes.length) return;
     var counts={};
     nodes.forEach(function(n){ var k=n.nlabel||"?"; counts[k]=(counts[k]||0)+1; });
@@ -582,7 +583,14 @@ function rO(g,t,A,e){if("a"===A&&!e)throw new TypeError("Private accessor was de
       var cls = "chip" + (state.hiddenLabels[k] ? " off" : "");
       return '<span class="'+cls+'" data-label="'+encodeURIComponent(k)+'" title="click to hide/show '+k+' ('+counts[k]+' nodes)"><i class="sw" style="background:'+col+'"></i>'+k+' '+counts[k]+'</span>';
     });
-    $("legend").innerHTML=items.join("")+'<span><i class="line"></i>edge</span>';
+    var ecounts={};
+    (edges||[]).forEach(function(e){ var k=e.etype||"?"; ecounts[k]=(ecounts[k]||0)+1; });
+    Object.keys(ecounts).sort(function(a,b){ return ecounts[b]-ecounts[a] || (a<b?-1:1); }).forEach(function(k){
+      var s=edgeStyleOf(k);
+      var cls = "chip" + (state.hiddenEdges[k] ? " off" : "");
+      items.push('<span class="'+cls+'" data-etype="'+encodeURIComponent(k)+'" title="click to hide/show '+k+' edges ('+ecounts[k]+')"><i class="line" style="border-top-color:'+s.color+'"></i>'+k+' '+ecounts[k]+'</span>');
+    });
+    $("legend").innerHTML=items.join("");
   }
 
   function render(rows, columns){
@@ -597,7 +605,7 @@ function rO(g,t,A,e){if("a"===A&&!e)throw new TypeError("Private accessor was de
     updateLegend(g.nodes);
     state.allNodes = g.nodes; state.allEdges = g.edges;
     state.highlight = null; state.pathFrom = null;  // fresh query resets the view
-    buildLegend(g.nodes);
+    buildLegend(g.nodes, g.edges);
     drawNet();
     applyView();
     $("hint").textContent = g.nodes.length+" nodes · "+g.edges.length+" edges";
@@ -636,14 +644,35 @@ function rO(g,t,A,e){if("a"===A&&!e)throw new TypeError("Private accessor was de
     return o;
   }
 
+  // DAT-633: per-relationship-type edge styling. Known types get a fixed
+  // colour + dash signature; unknown types hash-pick (stable across reloads)
+  // from the edge palette — same idea as the node colourOf hash.
+  var EDGE_STYLE = {
+    ADDRESSES:    {color:"#3fb950", dashes:false},
+    PRODUCED:     {color:"#4aa3df", dashes:false},
+    MUTATED_FROM: {color:"#c9962c", dashes:[6,5]},
+    HYPOTHESIZES: {color:"#8a5cd6", dashes:false},
+    MENTIONS:     {color:"#8fa3ba", dashes:[2,4]},
+    SUPPORTS:     {color:"#48cce0", dashes:false},
+    CONTRADICTS:  {color:"#ff6b5e", dashes:false}
+  };
+  var EDGE_PALETTE = ["#4aa3df","#3fb950","#c9962c","#e0488f","#8a5cd6","#48cce0","#e0b848","#ff6b5e"];
+  function edgeStyleOf(etype){
+    if(EDGE_STYLE[etype]) return EDGE_STYLE[etype];
+    var h=0; for(var i=0;i<etype.length;i++){ h=(h*131+etype.charCodeAt(i))>>>0; }
+    return {color:EDGE_PALETTE[h%EDGE_PALETTE.length], dashes:false};
+  }
+
   function styledEdge(e, i, st){
-    var base = e.etype==="MUTATED_FROM" ? "#c9962c" : "#2a7f7f";
+    var dims = edgeStyleOf(e.etype);
+    var base = dims.color;
     var o = {id:String(i), from:e.from, to:e.to, label:e.label, title:e.title,
-             arrows:{to:{enabled:true,scaleFactor:0.7}}, smooth:{type:"continuous"}};
-    if(e.etype==="MUTATED_FROM") o.dashes = true;
-    if(st === "dim"){ o.color = {color:base, opacity:0.08}; o.font = {color:"#2b394c", size:10}; }
-    else if(st === "hi"){ o.color = {color:"#4aa3df", opacity:1}; o.width = 3; o.font = {color:"#9fc3e8", size:10}; }
-    else { o.color = {color:base, opacity:0.75}; o.font = {color:"#b9c8d8", size:10}; }
+             arrows:{to:{enabled:true,scaleFactor:0.7}}, smooth:{type:"continuous"},
+             dashes:dims.dashes || false,
+             font:{color:"#8fa3ba", size:9, strokeWidth:0}};
+    if(st === "dim"){ o.color = {color:base, opacity:0.08}; o.font = {color:"#2b394c", size:9}; }
+    else if(st === "hi"){ o.color = {color:base, opacity:1}; o.width = 3; o.font = {color:"#dfe9f5", size:10, strokeWidth:0}; }
+    else { o.color = {color:base, opacity:0.75}; }
     return o;
   }
 
@@ -718,6 +747,7 @@ function rO(g,t,A,e){if("a"===A&&!e)throw new TypeError("Private accessor was de
       wantNodes[String(n.id)] = styledNode(n, st);
     });
     state.allEdges.forEach(function(e,i){
+      if(state.hiddenEdges[e.etype]) return;
       if(!(String(e.from) in modes) || !(String(e.to) in modes)) return;
       var st = "normal";
       if(hi){ if(!hi.edges[String(i)]) return; st = "hi"; }
@@ -759,6 +789,13 @@ function rO(g,t,A,e){if("a"===A&&!e)throw new TypeError("Private accessor was de
     $("detail").style.display="block";
   }
 
+  function showDetailEdge(e){
+    $("d-title").textContent = e.etype;
+    var props = e.properties || {};
+    $("d-body").textContent = Object.keys(props).length ? JSON.stringify(props,null,2) : "(no attributes)";
+    $("detail").style.display="block";
+  }
+
   function clearView(){
     state.highlight = null; state.pathFrom = null;
     $("hint").textContent = state.allNodes.length + " nodes · " + state.allEdges.length + " edges";
@@ -767,6 +804,13 @@ function rO(g,t,A,e){if("a"===A&&!e)throw new TypeError("Private accessor was de
 
   function onNetClick(p){
     if(!p.nodes.length){
+      if(p.edges && p.edges.length){
+        var ed = null;
+        state.allEdges.forEach(function(e,i){
+          if(String(i) === String(p.edges[0])){ ed = e; }
+        });
+        if(ed){ clearView(); showDetailEdge(ed); return; }
+      }
       clearView();
       $("detail").style.display="none";
       return;
@@ -884,17 +928,22 @@ function rO(g,t,A,e){if("a"===A&&!e)throw new TypeError("Private accessor was de
   $("legend").onclick = function(ev){
     var el = ev.target && ev.target.closest ? ev.target.closest(".chip") : null;
     if(!el) return;
-    var lab = decodeURIComponent(el.getAttribute("data-label"));
-    if(state.hiddenLabels[lab]){ delete state.hiddenLabels[lab]; } else { state.hiddenLabels[lab] = 1; }
-    buildLegend(state.allNodes);
+    if(el.getAttribute("data-etype") !== null){
+      var ety = decodeURIComponent(el.getAttribute("data-etype"));
+      if(state.hiddenEdges[ety]){ delete state.hiddenEdges[ety]; } else { state.hiddenEdges[ety] = 1; }
+    } else {
+      var lab = decodeURIComponent(el.getAttribute("data-label"));
+      if(state.hiddenLabels[lab]){ delete state.hiddenLabels[lab]; } else { state.hiddenLabels[lab] = 1; }
+    }
+    buildLegend(state.allNodes, state.allEdges);
     applyView();
   };
   $("q-filter").oninput = function(){ state.filter = this.value; applyView(); };
   $("btn-clearview").onclick = function(){
     state.filter = ""; $("q-filter").value = "";
-    state.hiddenLabels = {};
+    state.hiddenLabels = {}; state.hiddenEdges = {};
     clearView();
-    buildLegend(state.allNodes);
+    buildLegend(state.allNodes, state.allEdges);
     applyView();
   };
   document.addEventListener("keydown", function(e){
