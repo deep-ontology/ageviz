@@ -10,6 +10,7 @@ comparison in the UI.
 import json
 import os
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -26,10 +27,20 @@ VISION_ENV = {
 }
 
 
-def _bare_handler():
+def _bare_handler(sid="authsid"):
     h = object.__new__(app.Handler)
     h.sent = []
     h._send = lambda code, obj, *a, **kw: h.sent.append((code, obj))
+    # The DAT-622 login gate runs before routing: carry a live auth session.
+    app.AUTH_SESSIONS[sid] = {"user": "tester", "expires": time.time() + 999}
+
+    class _H:
+        def get(self, name, default=None):
+            if name == "Cookie":
+                return f"agev_auth={sid}"
+            return None
+
+    h.headers = _H()
     return h
 
 
