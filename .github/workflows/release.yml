@@ -110,7 +110,7 @@ jobs:
   # Create the GitHub Release object (the Releases page) for the tag.
   release:
     needs: image
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' || inputs.publish == true
     runs-on: ubuntu-latest
     permissions:
       contents: write
