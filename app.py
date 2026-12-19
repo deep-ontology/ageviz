@@ -250,6 +250,81 @@ def _colour_prompt(labels):
     )
 
 
+# --- AI query helper (DAT-635) ------------------------------------------------
+# Server-configured OpenAI-compatible chat endpoint (AGEVIZ_AI_KEY,
+# AGEVIZ_AI_BASE_URL, AGEVIZ_AI_MODEL).  Enabled iff key AND model are set;
+# the base URL defaults to the public OpenAI API.  The helper turns a
+# plain-language ask into a Cypher (or SQL) suggestion.  It never runs
+# anything, never sees row data — only schema facts (graph name, label and
+# edge-type lists with element counts) go into the prompt — and the key,
+# base URL and model are never logged and never echoed back to the client.
+def ai_cfg():
+    return {
+        "key": os.environ.get("AGEVIZ_AI_KEY", ""),
+        "base_url": os.environ.get("AGEVIZ_AI_BASE_URL", "https://api.openai.com/v1").rstrip("/"),
+        "model": os.environ.get("AGEVIZ_AI_MODEL", ""),
+    }
+
+
+def ai_available():
+    cfg = ai_cfg()
+    return bool(cfg["key"] and cfg["model"])
+
+
+AI_TIMEOUT = 15  # seconds; the helper must never hang the UI
+AI_MAX_SCHEMA_ENTRIES = 64
+AI_MAX_ASK = 2000
+
+
+def _redact_ai(text):
+    """Strip the key / base URL / model out of any error message."""
+    cfg = ai_cfg()
+    out = str(text or "")
+    for secret in (cfg["key"], cfg["base_url"], cfg["model"]):
+        if secret:
+            out = out.replace(secret, "[redacted]")
+    return out
+
+
+def _ai_chat(messages, timeout=AI_TIMEOUT):
+    """POST an OpenAI-compatible /chat/completions request, return the parsed body."""
+    cfg = ai_cfg()
+    req = urllib.request.Request(
+        cfg["base_url"] + "/chat/completions",
+        data=json.dumps({"model": cfg["model"], "messages": messages, "temperature": 0}).encode(),
+        headers={"Content-Type": "application/json", "Authorization": "Bearer " + cfg["key"]},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", "replace"))
+
+
+def _strip_query_reply(content):
+    """The model must reply with only a query; tolerate markdown fences/whitespace."""
+    return re.sub(r"```[a-zA-Z]*", "", str(content or "")).strip()
+
+
+def _ai_prompt(ask, schema_lines, sql_mode, graph):
+    lang = "SQL" if sql_mode else "Cypher"
+    ctx = "\n".join(schema_lines) if schema_lines else "(schema unknown — write generic queries)"
+    extra = ""
+    if sql_mode:
+        extra = (
+            " The query runs as raw SQL against PostgreSQL with Apache AGE: wrap graph "
+            f"queries as SELECT * FROM cypher('{graph or 'graph'}', $$ <Cypher> $$) "
+            "AS (a agtype, e agtype, b agtype); you may need SET search_path = ag_catalog, public;"
+        )
+    return (
+        "You are an Apache AGE graph query assistant inside a read-only graph viewer.\n"
+        f"The user is querying the graph '{graph or '?'}'.\n"
+        "Schema facts (labels, edge types, element counts — the ONLY data you may see):\n"
+        + ctx
+        + "\n"
+        f"Write ONE {lang} query that answers the request. Read-only queries only "
+        "(no CREATE/MERGE/SET/DELETE/DROP/INSERT/UPDATE).\n"
+        "Reply with ONLY the query — no prose, no markdown fences, no explanation." + extra
+    )
+
+
 def parse_agtype(value):
     """agtype comes back as text: {...}::vertex, [...]::path, bare scalars."""
     if value is None:
@@ -703,6 +778,7 @@ class Handler(BaseHTTPRequestHandler):
                         "available": vision_available(),
                         "model": cfg["model"] if vision_available() else None,
                     },
+                    "ai": {"available": ai_available()},  # DAT-635: name/model stay server-side
                     "auth": AUTH_ENABLED,
                 },
             )
@@ -745,6 +821,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._query(self._body())
             if path == "/api/colour-advice":
                 return self._colour_advice(self._body())
+            if path == "/api/ai/query":
+                return self._ai_query(self._body())
             if path == "/api/login" and not AUTH_ENABLED:
                 return self._send(400, {"error": "authentication disabled (open mode)"})
             if path == "/api/logout":
@@ -1125,6 +1203,88 @@ class Handler(BaseHTTPRequestHandler):
         if not out:
             return self._send(502, {"error": "vision reply contained no valid colours"})
         return self._send(200, {"ok": True, "colors": out, "model": vision_cfg()["model"]})
+
+    # ---------- AI query helper (DAT-635) ----------
+    def _ai_schema(self, graph):
+        """[(label, kind, count)] for one graph — schema facts, never row data."""
+        _, sess, _ = self._session(create=False)
+        if not sess:
+            return []
+        if not graph or not IDENT.match(graph):
+            return []
+
+        def fn(conn):
+            rows = self._fetch_all(
+                conn,
+                "SELECT name, kind FROM ag_catalog.ag_label "
+                "WHERE graph = (SELECT graphid FROM ag_catalog.ag_graph WHERE name = %s)",
+                (graph,),
+            )
+            out = []
+            for name, kind in rows:
+                name = str(name)
+                if not IDENT.match(name):
+                    continue
+                try:
+                    cnt = self._fetch_all(conn, f'SELECT count(*) FROM "{graph}".{name}')[0][0]
+                except Exception:
+                    cnt = None
+                out.append((name, str(kind), cnt))
+            return out
+
+        try:
+            with sess.lock:
+                res = _retry_operational(sess, fn)
+        except Exception:
+            return []
+        return res or []
+
+    def _ai_query(self, body):
+        """DAT-635: turn a plain-language ask into a Cypher/SQL suggestion.
+
+        Gated on AGEVIZ_AI_KEY + AGEVIZ_AI_MODEL; upstream errors become a 502
+        whose message is redacted of key/base URL/model.  The suggestion is
+        returned, never executed.
+        """
+        if not ai_available():
+            return self._send(
+                400,
+                {
+                    "error": "AI helper is not configured (set AGEVIZ_AI_KEY and AGEVIZ_AI_MODEL)",
+                    "available": False,
+                },
+            )
+        ask = str(body.get("ask") or "").strip()
+        if not ask:
+            raise ValueError("empty ask")
+        if len(ask) > AI_MAX_ASK:
+            raise ValueError(f"ask too long (max {AI_MAX_ASK} chars)")
+        sql_mode = bool(body.get("sqlMode"))
+        _, sess, _ = self._session(create=False)
+        graph = (body.get("graph") or (sess.cfg.get("graph") if sess else "") or "").strip()
+        if graph and not IDENT.match(graph):
+            raise ValueError("invalid graph name")
+        schema_lines = []
+        for name, kind, cnt in self._ai_schema(graph)[:AI_MAX_SCHEMA_ENTRIES]:
+            what = "edges" if kind == "e" else "nodes"
+            schema_lines.append(f"- {name}: {cnt if cnt is not None else '?'} {what}")
+        try:
+            data = _ai_chat(
+                [
+                    {"role": "system", "content": _ai_prompt(ask, schema_lines, sql_mode, graph)},
+                    {"role": "user", "content": ask},
+                ]
+            )
+        except Exception as e:
+            return self._send(502, {"error": _redact_ai(f"AI endpoint failed: {e}")})
+        try:
+            content = data["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError):
+            return self._send(502, {"error": "AI reply was not usable"})
+        query = _strip_query_reply(content)
+        if not query:
+            return self._send(502, {"error": "AI returned an empty query"})
+        return self._send(200, {"ok": True, "query": query})
 
 
 def main():
