@@ -7,6 +7,7 @@ the caps so clients can render honest "showing N of M" banners.
 """
 import sys
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -63,6 +64,18 @@ class _CookieHeaders:
     def get(self, name, default=None):
         if name == "Cookie":
             return f"agev_sid={self._sid}"
+        return None
+
+
+class _AuthCookieHeaders:
+    """Headers carrying the DAT-622 login cookie (agev_auth)."""
+
+    def __init__(self, sid):
+        self._sid = sid
+
+    def get(self, name, default=None):
+        if name == "Cookie":
+            return f"agev_auth={self._sid}"
         return None
 
 
@@ -204,9 +217,16 @@ class TestQueryPathsParametrised(unittest.TestCase):
     def test_meta_surfaces_caps(self):
         h = object.__new__(app.Handler)
         h.path = "/api/meta"
-        h.sent = []
-        h._send = lambda code, obj, *a, **kw: h.sent.append((code, obj))
-        h.do_GET()
+        h.headers = _AuthCookieHeaders("authsid")
+        app.AUTH_SESSIONS["authsid"] = {
+            "user": "tester", "expires": time.time() + 999,
+        }
+        try:
+            h.sent = []
+            h._send = lambda code, obj, *a, **kw: h.sent.append((code, obj))
+            h.do_GET()
+        finally:
+            app.AUTH_SESSIONS.pop("authsid", None)
         code, body = h.sent[0]
         self.assertEqual(code, 200)
         self.assertEqual(body["caps"], {
