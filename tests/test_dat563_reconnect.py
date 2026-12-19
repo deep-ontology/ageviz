@@ -140,7 +140,8 @@ class TestDurableConnection(unittest.TestCase):
         with p:
             h = _bare_handler(sid)
             h._graphs()
-        self.assertEqual(h.sent, [(200, {"graphs": ["g1", "g2"], "graph": "g"})])
+        self.assertEqual(h.sent, [(200, {"graphs": ["g1", "g2"], "graph": "g",
+                                         "rowCount": 2})])
         self.assertIs(sess.conn, fresh)
         self.assertEqual(record, [CFG])
 

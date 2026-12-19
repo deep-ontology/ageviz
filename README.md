@@ -55,6 +55,10 @@ docker run -p 8000:8000 \
 - **Graph and table tabs** over the same result, node inspection on click, PNG export.
 - **Zero frontend build.** One HTML file with vis-network inlined — no CDN, no npm, works offline.
 - **Session-scoped connections.** Credentials live server-side; the browser only posts them once on connect.
+- **Server-enforced result caps.** Queries without an explicit `LIMIT` return 200 rows; the hard ceiling is
+  1 000 rows on every query path (Cypher, raw SQL, graph listing) — over-limit results are clamped with a
+  `truncated` notice, never an error. The graph view draws at most 500 nodes / 500 edges and shows a
+  "showing N of M" banner. `GET /api/meta` publishes the live values (`caps.py` is the single source of truth).
 
 ## Requirements
 

@@ -18,6 +18,8 @@ import urllib.request
 
 import psycopg2
 
+import caps
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 SESSIONS = {}
 LOCK = threading.Lock()
@@ -245,6 +247,25 @@ def return_columns(cypher):
     return names
 
 
+def _split_head(stripped, tail):
+    """The part of the query before parse_return's tail segments."""
+    return stripped[:len(stripped) - sum(len(seg) for seg in tail)]
+
+
+def _assemble(head, tail, alias_map):
+    """Rebuild query text from head + tail, rewriting ORDER BY aliases back
+    to their source expressions.  head must be split from the ORIGINAL tail
+    (before any tail rewrite) — the length arithmetic only holds pre-rewrite."""
+    out = []
+    in_order_by = False
+    for seg in tail:
+        if in_order_by:
+            seg = substitute_aliases(seg, alias_map)
+        out.append(seg)
+        in_order_by = bool(re.fullmatch(r"ORDER\s+BY", seg, re.I))
+    return head + "".join(out)
+
+
 def build_query(cypher):
     """Return (column_names, cypher_text) ready for the cypher() wrapper.
 
@@ -255,15 +276,18 @@ def build_query(cypher):
     expression, which AGE accepts.
     """
     names, alias_map, tail, stripped = parse_return(cypher)
-    head_len = len(stripped) - sum(len(seg) for seg in tail)
-    out = []
-    in_order_by = False
-    for seg in tail:
-        if in_order_by:
-            seg = substitute_aliases(seg, alias_map)
-        out.append(seg)
-        in_order_by = bool(re.fullmatch(r"ORDER\s+BY", seg, re.I))
-    return names, stripped[:head_len] + "".join(out)
+    return names, _assemble(_split_head(stripped, tail), tail, alias_map)
+
+
+def capped_cypher(cypher):
+    """DAT-625: build_query + server-enforced row cap on the Cypher path.
+
+    Returns (column_names, cypher_text, limit) where a missing LIMIT gets the
+    default and an over-limit LIMIT is clamped (never an error)."""
+    names, alias_map, tail, stripped = parse_return(cypher)
+    head = _split_head(stripped, tail)
+    tail, limit = caps.clamp_cypher_limit_tail(tail)
+    return names, _assemble(head, tail, alias_map), limit
 
 
 # --- login / session auth (DAT-622) -----------------------------------------
@@ -525,6 +549,7 @@ class Handler(BaseHTTPRequestHandler):
             cfg = vision_cfg()
             return self._send(200, {
                 "version": APP_VERSION,
+                "caps": caps.caps_payload(),
                 "vision": {"available": vision_available(),
                            "model": cfg["model"] if vision_available() else None},
             })
@@ -652,7 +677,15 @@ class Handler(BaseHTTPRequestHandler):
         graphs = _retry_operational(sess, fn)
         if graphs is None:
             return self._send(401, {"error": "not connected"})
-        return self._send(200, {"graphs": graphs, "graph": sess.cfg.get("graph", "")})
+        # DAT-625: the graph listing is a query path too — same hard cap.
+        graphs, total, truncated = caps.truncate_rows(graphs)
+        out = {"graphs": graphs, "graph": sess.cfg.get("graph", ""), "rowCount": len(graphs)}
+        if truncated:
+            out["truncated"] = True
+            out["totalRows"] = total
+            out["rowLimit"] = caps.MAX_ROW_LIMIT
+            out["notice"] = f"showing {len(graphs)} of {total} graphs (server cap {caps.MAX_ROW_LIMIT})"
+        return self._send(200, out)
 
     def _server_version(self, conn):
         try:
@@ -682,10 +715,16 @@ class Handler(BaseHTTPRequestHandler):
         if graph and not IDENT.match(graph):
             raise ValueError("invalid graph name")
         t0 = time.time()
+        row_limit = None
         if mode == "sql":
+            # Raw SQL is never rewritten (CTEs, comments, trailing semicolons)
+            # — the cap is enforced by truncating the fetched rows: the
+            # user's own top-level LIMIT is honoured up to the hard max,
+            # otherwise the default applies.
             sql = text.rstrip(";")
+            row_limit = caps.sql_row_cap(sql)
         else:
-            names, cypher_text = build_query(text)
+            names, cypher_text, row_limit = capped_cypher(text)
             cols = ", ".join(f"{n} agtype" for n in names)
             sql = f"SELECT * FROM cypher('{graph}', $${cypher_text}$$) AS ({cols})"
 
@@ -700,9 +739,20 @@ class Handler(BaseHTTPRequestHandler):
         if out is None:
             return self._send(401, {"error": "not connected"})
         desc, raw = out
+        # DAT-625: defence in depth — clamp the fetched rows even when the
+        # LIMIT clause already did (covers raw SQL and any rewrite gap).
+        cap = row_limit if row_limit is not None else caps.MAX_ROW_LIMIT
+        raw, total, truncated = caps.truncate_rows(raw, maximum=cap)
         rows = [{desc[i]: parse_agtype(v) for i, v in enumerate(r)} for r in raw]
-        return self._send(200, {"columns": desc, "rows": rows, "rowCount": len(rows),
-                                "ms": int((time.time() - t0) * 1000), "sql": sql})
+        resp = {"columns": desc, "rows": rows, "rowCount": len(rows),
+                "ms": int((time.time() - t0) * 1000), "sql": sql}
+        if truncated:
+            resp["truncated"] = True
+            resp["totalRows"] = total
+            resp["notice"] = f"showing {len(rows)} of {total} rows (server cap {row_limit})"
+        if row_limit is not None:
+            resp["rowLimit"] = row_limit
+        return self._send(200, resp)
 
     def _colour_advice(self, body):
         """DAT-626: suggest per-label colours via the configured vision model."""
