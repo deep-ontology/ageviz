@@ -39,9 +39,6 @@
   aside textarea{flex:1;resize:none;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;line-height:1.5}
   .row{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
   .muted{color:var(--muted)}
-  .examples{display:flex;flex-direction:column;gap:4px}
-  .examples button{text-align:left;font-size:12px;padding:4px 7px;background:#131d28}
-  .examples button:hover{background:#1c2a39}
   section.view{flex:1;display:flex;flex-direction:column;min-width:0;position:relative}
   #graph-banner{position:absolute;left:50%;transform:translateX(-50%);bottom:40px;background:#161f2bdd;border:1px solid #e0b848;color:#e0b848;border-radius:8px;padding:5px 12px;font-size:12px;z-index:15;pointer-events:none;backdrop-filter:blur(4px)}
   .toolbar{display:flex;gap:8px;align-items:center;padding:7px 12px;border-bottom:1px solid var(--line);background:var(--panel)}
@@ -80,6 +77,17 @@
   .pp-row .lbl{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .pp-row .pp-arrow{color:var(--muted);font-style:normal}
   .pp-actions{display:flex;gap:8px;margin-top:10px}
+  /* DAT-636: example queries panel */
+  #examples-panel{position:absolute;left:14px;top:64px;width:430px;max-width:80vw;max-height:65%;overflow:auto;background:#111a24;border:1px solid var(--line);border-radius:10px;padding:12px;display:none;box-shadow:0 10px 30px #0008;z-index:25}
+  #examples-panel .pp-head{display:flex;align-items:center;margin-bottom:8px}
+  #examples-panel .pp-head b{color:var(--accent)}
+  #examples-panel .close{margin-left:auto;background:none;border:none;color:var(--muted);font-size:16px}
+  #ex-list{display:flex;flex-direction:column;gap:6px}
+  .ex-row{display:flex;gap:6px;align-items:stretch}
+  .ex-row .ex-load{flex:1;text-align:left;font-size:12px;line-height:1.35;background:#131d28;padding:5px 8px}
+  .ex-row .ex-load:hover{background:#1c2a39}
+  .ex-row .ex-load .badge{font-size:10px;color:var(--accent);margin-right:6px}
+  .ex-row .ex-adapt{font-size:11px;background:#131d28;white-space:nowrap}
   /* DAT-623: saved servers (pgAdmin style) */
   #saved .saved-head{font-size:9.5px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
   #saved-list{display:flex;flex-direction:column;gap:4px}
@@ -136,6 +144,7 @@
       <div class="row">
         <span class="muted">Cypher</span>
         <span class="spacer"></span>
+        <button id="btn-examples" class="muted" title="built-in example queries (loading one never runs it)">Examples</button>
         <button id="btn-ai" class="muted" style="display:none" title="ask the configured AI model for a query suggestion (never auto-runs)">AI</button>
         <button id="btn-sqlmode" class="muted" title="toggle raw SQL mode (paste SELECT ... FROM cypher(...))">SQL mode: off</button>
       </div>
@@ -145,12 +154,6 @@
         <button id="btn-clear">Clear</button>
       </div>
       <div class="muted" style="font-size:11.5px">Plain Cypher — the RETURN projection is auto-wrapped for AGE. Use SQL mode for anything exotic.</div>
-      <div class="examples">
-        <button data-q="MATCH (n) RETURN n LIMIT 200">show all nodes</button>
-        <button data-q="MATCH (a)-[e]->(b) RETURN a, e, b LIMIT 200">all edges</button>
-        <button data-q="MATCH (a)-[e]->(b) WHERE e.label='ADDRESSES' RETURN a, e, b LIMIT 200">filter by edge label</button>
-        <button data-q="MATCH (a)-[e]->(b) RETURN a, e, b LIMIT 5">small sample (5)</button>
-      </div>
     </aside>
 
     <section class="view">
@@ -184,6 +187,11 @@
   <div class="pp-head"><b>Suggested colours</b><button class="close" id="pp-close" title="discard">×</button></div>
   <div id="pp-rows"></div>
   <div class="pp-actions"><button id="pp-apply" class="primary">Apply</button><button id="pp-cancel">Keep current</button></div>
+</div>
+<div id="examples-panel">
+  <div class="pp-head"><b>Example queries</b><button class="close" id="ex-close" title="close">×</button></div>
+  <div class="muted" style="font-size:11px;margin-bottom:8px">Click an example to load it into the editor — it is never run automatically.</div>
+  <div id="ex-list"></div>
 </div>
 <div id="conn-dialog">
   <div class="cd-box">
@@ -273,6 +281,27 @@ function rO(g,t,A,e){if("a"===A&&!e)throw new TypeError("Private accessor was de
     PROBLEM:{shape:"dot",color:"#4a90d9",size:20},
     HYPOTHESIS:{shape:"diamond",color:"#e8a13a",size:14}
   };
+
+  // --- example queries (DAT-636) -------------------------------------------
+  // Generic, schema-agnostic starters. mode "hybrid" entries run in raw SQL
+  // mode (SET search_path + AGE cypher() inside SQL). Clicking an example
+  // loads it into the editor WITHOUT running it.
+  var EXAMPLES = [
+    {"title": "Two-hop neighbourhood", "desc": "everything within two hops of a node of one label", "mode": "cypher",
+     "text": "MATCH (a:Entity)-[e1]-(b)-[e2]-(c) RETURN a, e1, b, e2, c LIMIT 200"},
+    {"title": "Shortest path between two nodes", "desc": "replace the two id() values with real node ids", "mode": "cypher",
+     "text": "MATCH p = shortestPath((a)-[*..10]-(b)) WHERE id(a) = 1 AND id(b) = 2 RETURN p LIMIT 1"},
+    {"title": "Node counts per label", "desc": "how many nodes exist for each label", "mode": "cypher",
+     "text": "MATCH (n) UNWIND labels(n) AS lbl RETURN lbl, count(*) AS nodes ORDER BY nodes DESC LIMIT 50"},
+    {"title": "Edge counts per relationship type", "desc": "how many edges exist for each type", "mode": "cypher",
+     "text": "MATCH ()-[e]->() RETURN type(e) AS rel, count(*) AS edges ORDER BY edges DESC LIMIT 50"},
+    {"title": "Property-filtered nodes", "desc": "nodes of one label whose property matches", "mode": "cypher",
+     "text": "MATCH (n:Entity) WHERE n.name CONTAINS 'search term' RETURN n LIMIT 200"},
+    {"title": "Hybrid: SQL + AGE cypher()", "desc": "set search_path, then run a graph query from raw SQL", "mode": "hybrid",
+     "text": "SET search_path = ag_catalog, public;\nSELECT * FROM cypher('mygraph', $$ MATCH (a)-[e]->(b) RETURN a, e, b LIMIT 200 $$) AS (a agtype, e agtype, b agtype);"},
+    {"title": "Hybrid: full-text + graph join", "desc": "tsvector text search in Postgres joined to graph neighbours", "mode": "hybrid",
+     "text": "SET search_path = ag_catalog, public;\nWITH hits AS (\n  SELECT id FROM mytable WHERE tsv @@ to_tsquery('english', 'search & terms')\n)\nSELECT * FROM cypher('mygraph', $$ MATCH (a)-[e]->(b) RETURN a, e, b LIMIT 500 $$) AS (a agtype, e agtype, b agtype)\nWHERE (a->>'id')::bigint IN (SELECT id FROM hits);"}
+  ];
 
   function status(text, cls){ var e=$("s-conn"); e.textContent=text; e.className=cls||""; }
   function setErr(msg, cls){ var e=$("s-err"); e.textContent = msg ? ("⚠ " + msg) : ""; e.className = cls || ""; }
@@ -943,14 +972,12 @@ function rO(g,t,A,e){if("a"===A&&!e)throw new TypeError("Private accessor was de
   $("btn-clear").onclick = function(){ $("query").value=""; $("query").focus(); };
   $("tab-graph").onclick = function(){ tab("graph"); };
   $("tab-table").onclick = function(){ tab("table"); };
-  $("btn-sqlmode").onclick = function(){
-    state.sqlMode = !state.sqlMode;
-    this.textContent = "SQL mode: " + (state.sqlMode? "on":"off");
-    this.style.color = state.sqlMode? "var(--accent)":"";
-    $("query").value = state.sqlMode
-      ? "SELECT * FROM cypher('graph', $$ MATCH (a)-[e]->(b) RETURN a, e, b LIMIT 50 $$) AS (a agtype, e agtype, b agtype)"
-      : "MATCH (a)-[e]->(b) RETURN a, e, b LIMIT 200";
-  };
+  function setSqlMode(on){
+    state.sqlMode = !!on;
+    $("btn-sqlmode").textContent = "SQL mode: " + (state.sqlMode ? "on" : "off");
+    $("btn-sqlmode").style.color = state.sqlMode ? "var(--accent)" : "";
+  }
+  $("btn-sqlmode").onclick = function(){ setSqlMode(!state.sqlMode); };
   $("btn-png").onclick = function(){
     if(!state.net) return;
     var canvas = $("cy").querySelector("canvas");
@@ -1020,9 +1047,47 @@ function rO(g,t,A,e){if("a"===A&&!e)throw new TypeError("Private accessor was de
     post("/api/logout", {}).then(function(){ window.location.href = "/"; });
   };
 
-  document.querySelectorAll(".examples button").forEach(function(b){
-    b.onclick = function(){ $("query").value = b.getAttribute("data-q"); run(); };
-  });
+  // DAT-636: example queries panel. Loading an example fills the editor
+  // (switching to SQL mode for hybrid entries) and NEVER runs it; "Adapt
+  // with AI" opens the DAT-635 dialog with the example text as context.
+  function renderExamples(){
+    var list = $("ex-list");
+    list.innerHTML = "";
+    EXAMPLES.forEach(function(ex){
+      var row = document.createElement("div");
+      row.className = "ex-row";
+      var load = document.createElement("button");
+      load.className = "ex-load";
+      load.title = "load into the editor (does not run)";
+      load.innerHTML = '<span class="badge">' + esc(ex.mode) + '</span><b>' + esc(ex.title) +
+        '</b><br><span class="muted">' + esc(ex.desc) + '</span>';
+      load.onclick = function(){ loadExample(ex); };
+      var adapt = document.createElement("button");
+      adapt.className = "ex-adapt";
+      adapt.textContent = "Adapt with AI";
+      adapt.title = "open the AI helper with this example as context";
+      adapt.onclick = function(){ adaptExample(ex); };
+      row.appendChild(load);
+      row.appendChild(adapt);
+      list.appendChild(row);
+    });
+  }
+  function loadExample(ex){
+    setSqlMode(ex.mode === "hybrid");
+    $("query").value = ex.text;   // never auto-runs
+    $("query").focus();
+  }
+  function adaptExample(ex){
+    openAiDialog("Adapt this example query to my graph:\n" + ex.text +
+      "\n(example: " + ex.title + " — " + ex.desc + ")");
+  }
+  $("btn-examples").onclick = function(){
+    var p = $("examples-panel");
+    p.style.display = (p.style.display === "block") ? "none" : "block";
+    renderExamples();
+  };
+  $("ex-close").onclick = function(){ $("examples-panel").style.display = "none"; };
+
   $("c-graph").onchange = function(){ state.graph = this.value; run(); };
   $("query").addEventListener("keydown", function(e){
     if((e.ctrlKey||e.metaKey) && e.key==="Enter"){ e.preventDefault(); run(); }
