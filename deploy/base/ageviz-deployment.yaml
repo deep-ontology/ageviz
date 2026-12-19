@@ -1,0 +1,69 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ageviz
+  labels:
+    app.kubernetes.io/name: ageviz
+    app.kubernetes.io/component: viewer
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ageviz
+      app.kubernetes.io/component: viewer
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ageviz
+        app.kubernetes.io/component: viewer
+    spec:
+      containers:
+        - name: ageviz
+          # Published by the release pipeline on v* tags (docs/GHCR image).
+          image: ghcr.io/deep-ontology/ageviz:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8000
+          env:
+            - name: PORT
+              value: "8000"
+            # Pre-fill / auto-connect to the in-cluster AGE database.
+            - name: AGEV_HOST
+              value: ageviz-db
+            - name: AGEV_PORT
+              value: "5432"
+            - name: AGEV_DB
+              value: postgres
+            - name: AGEV_USER
+              value: postgres
+            - name: AGEV_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: ageviz-db-credentials
+                  key: password
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false
+            capabilities:
+              drop: ["ALL"]
