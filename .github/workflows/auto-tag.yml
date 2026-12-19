@@ -1,7 +1,7 @@
 name: Auto tag on merge to main
 
 # Runs on every push to main (a merged PR lands as a push event).
-# Base-100 versioning (Ibrahim 2026-12-18): each run bumps the patch value;
+# Base-100 versioning: each run bumps the patch value;
 # patch 100 rolls into minor; minor 100 rolls into major:
 #   v1.0.98, v1.0.99, v1.1.0, ... v1.99.99, v2.0.0, ...
 # Only vX.Y.Z tags are considered; other tags are ignored.

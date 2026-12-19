@@ -1,5 +1,4 @@
 # AGEViz pre-commit: ruff lint + format, then the full unit suite.
-# Ibrahim 2026-12-19: nothing gets committed without tests passing.
 # Enable after clone:  pip install pre-commit && pre-commit install
 repos:
   - repo: https://github.com/astral-sh/ruff-pre-commit

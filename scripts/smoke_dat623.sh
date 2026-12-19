@@ -2,8 +2,8 @@
 # DAT-623 live smoke: save -> list w/o password -> test -> one-click connect -> delete
 # against a real Apache AGE server (apache/age:release_PG16_1.6.0 on :15432).
 set -e
-cd /home/ibrahim/workspace/ageviz-dat623
-PY=/home/ibrahim/workspace/ageviz/.venv/bin/python
+ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" && cd "$ROOT" || true
+PY="${AGEVIZ_PYTHON:-python3}"
 
 VAULT=/tmp/ageviz-smoke-vault.json
 KEY=$($PY -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")
