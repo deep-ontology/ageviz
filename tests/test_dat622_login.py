@@ -30,6 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import bcrypt  # noqa: E402
 from argon2 import PasswordHasher  # noqa: E402
+
 import app  # noqa: E402
 
 # low-cost hashes keep the suite fast; verification reads the params from
@@ -96,11 +97,13 @@ class _AuthEnv(unittest.TestCase):
         app.LOGIN_FAILS.clear()
         app.SESSIONS.clear()
         self.clock = _Clock()
-        self._patches = [mock.patch.object(app, "_now", self.clock),
-                         # The gate tests exercise login-gated behaviour: force
-                         # gate-on. Open mode (AGEV_AUTH_ENABLED=0) is covered
-                         # by TestOpenMode below.
-                         mock.patch.object(app, "AUTH_ENABLED", True)]
+        self._patches = [
+            mock.patch.object(app, "_now", self.clock),
+            # The gate tests exercise login-gated behaviour: force
+            # gate-on. Open mode (AGEV_AUTH_ENABLED=0) is covered
+            # by TestOpenMode below.
+            mock.patch.object(app, "AUTH_ENABLED", True),
+        ]
         for p in self._patches:
             p.start()
             self.addCleanup(p.stop)
@@ -121,6 +124,7 @@ class _AuthEnv(unittest.TestCase):
 
 def _tmpdir():
     import tempfile
+
     return tempfile.TemporaryDirectory()
 
 
@@ -135,7 +139,7 @@ def sent_cookie(h, index=0):
     extra = h.sent[index]["extra"]
     if isinstance(extra, dict):
         return extra.get("Set-Cookie")
-    for k, v in (extra or []):
+    for k, v in extra or []:
         if k == "Set-Cookie":
             return v
     return None
@@ -172,8 +176,7 @@ class TestUnauthenticatedGate(_AuthEnv):
             h = _handler(path)
             h.do_GET()
             self.assertEqual(h.sent[0]["code"], 401, path)
-        for path in ("/api/query", "/api/connect", "/api/graphs",
-                     "/api/disconnect", "/api/logout"):
+        for path in ("/api/query", "/api/connect", "/api/graphs", "/api/disconnect", "/api/logout"):
             h = _handler(path, body={})
             h.do_POST()
             self.assertEqual(h.sent[0]["code"], 401, path)
@@ -283,8 +286,10 @@ class TestLogin(_AuthEnv):
 class TestUsersFile(unittest.TestCase):
     def test_loads_dict_and_bare_list_formats(self):
         with _tmpdir() as d:
-            for payload in ({"users": [{"username": "a", "password_hash": ARGON2_HASH}]},
-                            [{"username": "a", "password_hash": ARGON2_HASH}]):
+            for payload in (
+                {"users": [{"username": "a", "password_hash": ARGON2_HASH}]},
+                [{"username": "a", "password_hash": ARGON2_HASH}],
+            ):
                 path = Path(d) / "u.json"
                 path.write_text(json.dumps(payload))
                 users = app.load_users(str(path))
@@ -293,8 +298,9 @@ class TestUsersFile(unittest.TestCase):
     def test_plaintext_password_hash_is_rejected(self):
         with _tmpdir() as d:
             path = Path(d) / "u.json"
-            path.write_text(json.dumps({"users": [
-                {"username": "a", "password_hash": "s3cret-password"}]}))
+            path.write_text(
+                json.dumps({"users": [{"username": "a", "password_hash": "s3cret-password"}]})
+            )
             with self.assertRaises(ValueError) as cm:
                 app.load_users(str(path))
             self.assertIn("never plaintext", str(cm.exception))
@@ -317,7 +323,7 @@ class TestSessionExpiry(_AuthEnv):
         h = _handler("/api/config", cookie=f"agev_auth={sid}")
         h.do_GET()
         self.assertEqual(h.sent[0]["code"], 200)
-        self.clock.advance(60)   # exactly at expiry -> gone
+        self.clock.advance(60)  # exactly at expiry -> gone
         h2 = _handler("/api/config", cookie=f"agev_auth={sid}")
         h2.do_GET()
         self.assertEqual(h2.sent[0]["code"], 401)
@@ -351,8 +357,11 @@ class TestLogout(_AuthEnv):
         h = _handler("/api/logout", cookie=cookie, body={})
         h.do_POST()
         self.assertEqual(h.sent[0]["code"], 200)
-        self.assertNotIn(auth_sid, app.AUTH_SESSIONS,
-                         "logout must remove the session server-side, not just the cookie")
+        self.assertNotIn(
+            auth_sid,
+            app.AUTH_SESSIONS,
+            "logout must remove the session server-side, not just the cookie",
+        )
         # the invalidated cookie must no longer open anything
         h2 = _handler("/api/config", cookie=f"agev_auth={auth_sid}")
         h2.do_GET()
@@ -391,7 +400,7 @@ class TestLoginRateLimit(_AuthEnv):
         codes = self._fail_n(app.LOGIN_MAX_FAILS)
         self.assertEqual(codes, [401] * app.LOGIN_MAX_FAILS)
         h = _handler("/api/login")
-        login(h)   # correct password — still blocked
+        login(h)  # correct password — still blocked
         self.assertEqual(h.sent[0]["code"], 429)
         body = h.sent[0]["body"]
         self.assertGreater(body["retry_after"], 0)
@@ -404,8 +413,9 @@ class TestLoginRateLimit(_AuthEnv):
         self.assertEqual(rec["locked_until"], self.clock.t + app.LOGIN_BACKOFF_BASE)
         self.clock.advance(app.LOGIN_BACKOFF_BASE + 1)
         self._fail_n(1)
-        self.assertEqual(app.LOGIN_FAILS["alice"]["locked_until"],
-                         self.clock.t + app.LOGIN_BACKOFF_BASE * 2)
+        self.assertEqual(
+            app.LOGIN_FAILS["alice"]["locked_until"], self.clock.t + app.LOGIN_BACKOFF_BASE * 2
+        )
         # sweep failures until the cap holds
         for _ in range(20):
             self.clock.advance(app.LOGIN_BACKOFF_CAP + 1)
@@ -418,7 +428,7 @@ class TestLoginRateLimit(_AuthEnv):
         self._fail_n(app.LOGIN_MAX_FAILS)
         self.clock.advance(app.LOGIN_BACKOFF_BASE + 1)
         h = _handler("/api/login")
-        login(h)   # correct password, lockout elapsed
+        login(h)  # correct password, lockout elapsed
         self.assertEqual(h.sent[0]["code"], 200)
         self.assertNotIn("alice", app.LOGIN_FAILS)
         # and the slate is clean: a couple of failures no longer lock
@@ -426,8 +436,12 @@ class TestLoginRateLimit(_AuthEnv):
         self.assertEqual(app.LOGIN_FAILS["alice"]["locked_until"], 0)
 
     def test_lockout_is_per_username(self):
-        self._users_file([{"username": "alice", "password_hash": ARGON2_HASH},
-                          {"username": "bob", "password_hash": BCRYPT_HASH}])
+        self._users_file(
+            [
+                {"username": "alice", "password_hash": ARGON2_HASH},
+                {"username": "bob", "password_hash": BCRYPT_HASH},
+            ]
+        )
         for _ in range(app.LOGIN_MAX_FAILS):
             login(_handler("/api/login"), username="alice", password="wrong")
         h = _handler("/api/login")
@@ -446,14 +460,16 @@ class TestLoginRateLimit(_AuthEnv):
         self._users_file([{"username": "alice", "password_hash": ARGON2_HASH}])
         codes = []
         errors = []
+
         def hammer():
             try:
                 for _ in range(20):
                     h = _handler("/api/login")
                     login(h, password="wrong")
                     codes.append(h.sent[0]["code"])
-            except Exception as e:   # noqa: BLE001
+            except Exception as e:  # noqa: BLE001
                 errors.append(e)
+
         threads = [threading.Thread(target=hammer) for _ in range(8)]
         for t in threads:
             t.start()

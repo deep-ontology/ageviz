@@ -6,6 +6,7 @@ mode) must go through these numbers; nothing else in the codebase may
 hard-code a limit.  The caps are surfaced to clients via GET /api/meta so
 the frontend can render "showing N of M" banners instead of guessing.
 """
+
 import re
 
 # Rows a query returns when the user did not ask for a specific limit.

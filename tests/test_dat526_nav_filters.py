@@ -42,7 +42,7 @@ def extract_function(src: str, name: str) -> str:
         elif src[j] == "}":
             depth -= 1
             if depth == 0:
-                return src[m.start():j + 1]
+                return src[m.start() : j + 1]
     raise AssertionError(f"function {name}() is unbalanced")
 
 
@@ -72,7 +72,7 @@ class TestNavigationStructure(unittest.TestCase):
     def test_label_filter_state_and_chips(self):
         self.assertIn("hiddenLabels:{}", self.src)
         self.assertIn("chip", extract_function(self.src, "buildLegend"))
-        self.assertIn('data-label', self.src)
+        self.assertIn("data-label", self.src)
         self.assertIn('$("legend").onclick', self.src)
         self.assertIn("state.hiddenLabels[n.nlabel]", extract_function(self.src, "applyView"))
 
@@ -109,12 +109,16 @@ class TestGraphAlgorithms(unittest.TestCase):
     """shortestPath / focusHighlight are extracted and executed under node."""
 
     def _run(self, fn_name, fn_src, edges, src, dst=None):
-        emit = json.dumps(fn_name)
+        _emit = json.dumps(fn_name)  # kept for parity with the app-side emit shape
         harness = (
-            "let state = {allEdges: " + json.dumps(edges) + "};\n"
-            + fn_src + "\n"
+            "let state = {allEdges: "
+            + json.dumps(edges)
+            + "};\n"
+            + fn_src
+            + "\n"
             + f"console.log(JSON.stringify({fn_name}("
-            + json.dumps(src) + (", " + json.dumps(dst) if dst is not None else "")
+            + json.dumps(src)
+            + (", " + json.dumps(dst) if dst is not None else "")
             + ")));"
         )
         return run_node_js(harness)
@@ -140,8 +144,7 @@ class TestGraphAlgorithms(unittest.TestCase):
         self.assertEqual(set(path["edges"]), {"3"})
 
     def test_shortest_path_visits_intermediate_nodes(self):
-        edges = [{"from": "a", "to": "b"}, {"from": "b", "to": "c"},
-                 {"from": "c", "to": "d"}]
+        edges = [{"from": "a", "to": "b"}, {"from": "b", "to": "c"}, {"from": "c", "to": "d"}]
         path = self._run("shortestPath", self.shortest_path, edges, "a", "d")
         self.assertEqual(set(path["nodes"]), {"a", "b", "c", "d"})
         self.assertEqual(set(path["edges"]), {"0", "1", "2"})
@@ -173,7 +176,8 @@ class TestBuiltArtifact(unittest.TestCase):
         tpl = (ROOT / "index.template.html").read_text()
         vendor = (ROOT / "vendor" / "vis-network.min.js").read_text()
         self.assertEqual(
-            (ROOT / "index.html").read_text(), tpl.replace("__VIS__", vendor),
+            (ROOT / "index.html").read_text(),
+            tpl.replace("__VIS__", vendor),
             "index.html is stale — run `make build` after editing index.template.html",
         )
 

@@ -4,6 +4,7 @@ Follows the template-parsing conventions of tests/test_label_contrast.py and
 test_dat526_nav_filters.py: assertions read index.template.html (the sync test
 elsewhere guarantees index.html is rebuilt from it).
 """
+
 import re
 import unittest
 from pathlib import Path
@@ -53,15 +54,20 @@ class TestEdgeLabelsAndAttributes(unittest.TestCase):
 
     def test_edge_hover_title_carries_the_properties(self):
         # build() edge creation: title = etype + pretty property JSON (300 cap)
-        m = re.search(r'etype:cell\.label, title:cell\.label\+"\\n"\+JSON\.stringify\(props', self.js)
+        m = re.search(
+            r'etype:cell\.label, title:cell\.label\+"\\n"\+JSON\.stringify\(props', self.js
+        )
         self.assertTrue(m, "edge hover must include its attributes")
 
     def test_edge_click_opens_detail_panel_with_full_attributes(self):
         self.assertIn("function showDetailEdge", self.js)
         self.assertIn("p.edges && p.edges.length", self.js)
         # the panel body is the full property JSON, never truncated by the caller
-        m = re.search(r"function showDetailEdge\(e\)\{.*?JSON\.stringify\(props,null,2\)", self.js,
-                      __import__("re").S)
+        m = re.search(
+            r"function showDetailEdge\(e\)\{.*?JSON\.stringify\(props,null,2\)",
+            self.js,
+            __import__("re").S,
+        )
         self.assertTrue(m, "detail panel must render complete attribute JSON")
 
 
@@ -73,17 +79,17 @@ class TestEdgeLegendAndFilters(unittest.TestCase):
         self.assertIn("hiddenEdges:{}", self.js)
 
     def test_legend_renders_per_etype_chips(self):
-        self.assertIn('data-etype=', self.js)
-        self.assertIn('edgeStyleOf(k)', self.js)
+        self.assertIn("data-etype=", self.js)
+        self.assertIn("edgeStyleOf(k)", self.js)
 
     def test_legend_click_toggles_edge_types(self):
-        self.assertIn('state.hiddenEdges[ety]', self.js)
+        self.assertIn("state.hiddenEdges[ety]", self.js)
 
     def test_apply_view_hides_edges_of_hidden_types(self):
         self.assertIn("if(state.hiddenEdges[e.etype]) return;", self.js)
 
     def test_reset_view_clears_edge_filters_too(self):
-        self.assertIn('state.hiddenLabels = {}; state.hiddenEdges = {};', self.js)
+        self.assertIn("state.hiddenLabels = {}; state.hiddenEdges = {};", self.js)
 
 
 if __name__ == "__main__":

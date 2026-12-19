@@ -7,6 +7,7 @@ luminance-based default label colouring is independent of it.  Chosen
 colours persist per connected user in localStorage with a before/after
 comparison in the UI.
 """
+
 import json
 import os
 import sys
@@ -49,8 +50,10 @@ def _upstream_reply(colors):
     return {"choices": [{"message": {"content": content}}]}
 
 
-LABELS = [{"label": "PROBLEM", "count": 30, "current": "#4a90d9"},
-          {"label": "HYPOTHESIS", "count": 12, "current": "#e8a13a"}]
+LABELS = [
+    {"label": "PROBLEM", "count": 30, "current": "#4a90d9"},
+    {"label": "HYPOTHESIS", "count": 12, "current": "#e8a13a"},
+]
 
 
 class TestVisionConfigGating(unittest.TestCase):
@@ -60,8 +63,9 @@ class TestVisionConfigGating(unittest.TestCase):
             self.assertEqual(app.vision_cfg(), {"url": "", "key": "", "model": ""})
 
     def test_url_and_model_required_key_optional(self):
-        with mock.patch.dict(os.environ, {"AGEVIZ_VISION_URL": "http://x",
-                                          "AGEVIZ_VISION_MODEL": "m"}, clear=True):
+        with mock.patch.dict(
+            os.environ, {"AGEVIZ_VISION_URL": "http://x", "AGEVIZ_VISION_MODEL": "m"}, clear=True
+        ):
             self.assertTrue(app.vision_available())
 
     def test_url_without_model_is_not_available(self):
@@ -81,8 +85,7 @@ class TestVisionConfigGating(unittest.TestCase):
         h.path = "/api/meta"
         with mock.patch.dict(os.environ, VISION_ENV, clear=True):
             h.do_GET()
-        self.assertEqual(h.sent[0][1]["vision"],
-                         {"available": True, "model": "gpt-4o-mini"})
+        self.assertEqual(h.sent[0][1]["vision"], {"available": True, "model": "gpt-4o-mini"})
 
 
 class TestColourAdviceEndpoint(unittest.TestCase):
@@ -109,9 +112,11 @@ class TestColourAdviceEndpoint(unittest.TestCase):
             self.h._colour_advice({"labels": ["PROBLEM"]})
 
     def test_success_returns_suggested_colours(self):
-        with mock.patch.object(app, "_vision_chat",
-                               return_value=_upstream_reply(
-                                   {"PROBLEM": "#FF6B4A", "HYPOTHESIS": "#3ad09e"})):
+        with mock.patch.object(
+            app,
+            "_vision_chat",
+            return_value=_upstream_reply({"PROBLEM": "#FF6B4A", "HYPOTHESIS": "#3ad09e"}),
+        ):
             self.h._colour_advice({"labels": LABELS})
         code, body = self.h.sent[0]
         self.assertEqual(code, 200)
@@ -120,8 +125,9 @@ class TestColourAdviceEndpoint(unittest.TestCase):
         self.assertEqual(body["model"], "gpt-4o-mini")
 
     def test_unknown_labels_and_invalid_colours_filtered(self):
-        reply = _upstream_reply({"PROBLEM": "#ff6b4a", "GHOST": "#123456",
-                                 "HYPOTHESIS": "red", "BAD": "#000000"})
+        reply = _upstream_reply(
+            {"PROBLEM": "#ff6b4a", "GHOST": "#123456", "HYPOTHESIS": "red", "BAD": "#000000"}
+        )
         with mock.patch.object(app, "_vision_chat", return_value=reply):
             self.h._colour_advice({"labels": LABELS})
         self.assertEqual(self.h.sent[0][1]["colors"], {"PROBLEM": "#ff6b4a"})
@@ -133,14 +139,18 @@ class TestColourAdviceEndpoint(unittest.TestCase):
         self.assertTrue(self.h.sent[0][1]["error"].startswith("vision endpoint failed:"))
 
     def test_unusable_reply_is_502(self):
-        with mock.patch.object(app, "_vision_chat",
-                               return_value={"choices": [{"message": {"content": "sorry, no json"}}]}):
+        with mock.patch.object(
+            app,
+            "_vision_chat",
+            return_value={"choices": [{"message": {"content": "sorry, no json"}}]},
+        ):
             self.h._colour_advice({"labels": LABELS})
         self.assertEqual(self.h.sent[0][0], 502)
 
     def test_all_invalid_colours_is_502(self):
-        with mock.patch.object(app, "_vision_chat",
-                               return_value=_upstream_reply({"PROBLEM": "#000000"})):
+        with mock.patch.object(
+            app, "_vision_chat", return_value=_upstream_reply({"PROBLEM": "#000000"})
+        ):
             self.h._colour_advice({"labels": LABELS})
         self.assertEqual(self.h.sent[0][0], 502)
 
@@ -195,10 +205,11 @@ class TestColourValidation(unittest.TestCase):
         self.assertIsNone(app.normalise_hex(None))
 
     def test_parse_vision_json_handles_fences_and_prose(self):
-        self.assertEqual(app._parse_vision_json('```json\n{"colors": {"a": "#112233"}}\n```'),
-                         {"colors": {"a": "#112233"}})
-        self.assertEqual(app._parse_vision_json('prose {"colors":{}} trailing'),
-                         {"colors": {}})
+        self.assertEqual(
+            app._parse_vision_json('```json\n{"colors": {"a": "#112233"}}\n```'),
+            {"colors": {"a": "#112233"}},
+        )
+        self.assertEqual(app._parse_vision_json('prose {"colors":{}} trailing'), {"colors": {}})
         with self.assertRaises(ValueError):
             app._parse_vision_json("no json here")
 
@@ -231,16 +242,19 @@ class TestFrontendAdvisor(unittest.TestCase):
         # The merged luminance-based default must stay self-contained.
         self.assertIn("function relLum(", self.tpl)
         self.assertIn("function textColorFor(", self.tpl)
-        fn = self.tpl[self.tpl.index("function textColorFor("):]
-        fn = fn[:fn.index("}")]
+        fn = self.tpl[self.tpl.index("function textColorFor(") :]
+        fn = fn[: fn.index("}")]
         self.assertNotIn("vision", fn.lower())
         self.assertNotIn("AGEVIZ_VISION", self.tpl.split("<script>")[1])
 
     def test_built_index_html_is_in_sync(self):
         vendor = (ROOT / "vendor" / "vis-network.min.js").read_text()
         built = (ROOT / "index.html").read_text()
-        self.assertEqual(built, (ROOT / "index.template.html").read_text().replace("__VIS__", vendor),
-                         "index.html is stale — run `make build` after editing index.template.html")
+        self.assertEqual(
+            built,
+            (ROOT / "index.template.html").read_text().replace("__VIS__", vendor),
+            "index.html is stale — run `make build` after editing index.template.html",
+        )
 
 
 if __name__ == "__main__":
