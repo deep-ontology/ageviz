@@ -13,11 +13,11 @@ ENV PORT=8000 \
 
 WORKDIR /app
 
-RUN pip install --no-cache-dir psycopg2-binary==2.9.9 \
+RUN pip install --no-cache-dir psycopg2-binary==2.9.9 argon2-cffi==25.1.0 bcrypt==5.1.0 \
     && groupadd --system ageviz \
     && useradd --system --gid ageviz ageviz
 
-COPY --chown=ageviz:ageviz app.py index.html ./
+COPY --chown=ageviz:ageviz app.py index.html login.html ./
 
 USER ageviz
 EXPOSE 8000
