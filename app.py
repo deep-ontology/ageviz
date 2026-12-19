@@ -31,6 +31,17 @@ LOGIN_FAILS = {}     # lowercase username -> {"fails": n, "locked_until": ts}
 SESSION_COOKIE = "agev_sid"    # DB-connection session cookie (pre-existing)
 AUTH_COOKIE = "agev_auth"      # login session cookie (HttpOnly, server-side)
 USERS_FILE = os.environ.get("AGEV_USERS_FILE", "")   # path to JSON users file (a secret)
+
+# Ibrahim 2026-12-19: auth is optional. Default = enabled iff AGEV_USERS_FILE
+# is set (back-compat with the fail-closed login). Set AGEV_AUTH_ENABLED=0
+# for an open viewer (no login, no user/pass).
+_auth_env = os.environ.get("AGEV_AUTH_ENABLED", "").strip().lower()
+if _auth_env in ("0", "false"):
+    AUTH_ENABLED = False
+elif _auth_env in ("1", "true"):
+    AUTH_ENABLED = True
+else:
+    AUTH_ENABLED = bool(USERS_FILE)
 SESSION_TTL = int(os.environ.get("AGEV_SESSION_TTL", "28800"))  # 8h
 LOGIN_MAX_FAILS = 5
 LOGIN_BACKOFF_BASE = 30   # seconds; first lockout window, doubles per extra failure
@@ -599,7 +610,12 @@ class Handler(BaseHTTPRequestHandler):
 
         Expired sessions are pruned server-side on sight, so an expired
         cookie is indistinguishable from a logged-out one.
+
+        Open mode (AUTH_ENABLED False): an anonymous session — every route
+        serves without login.
         """
+        if not AUTH_ENABLED:
+            return "anon", {"user": "anon", "expires": float("inf")}
         sid = self._cookie(AUTH_COOKIE)
         if not sid:
             return None
@@ -666,6 +682,7 @@ class Handler(BaseHTTPRequestHandler):
                 "caps": caps.caps_payload(),
                 "vision": {"available": vision_available(),
                            "model": cfg["model"] if vision_available() else None},
+                "auth": AUTH_ENABLED,
             })
         if path == "/api/connections":
             return self._connections_list()
@@ -679,6 +696,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urlparse(self.path).path
         try:
+            if path == "/api/login" and not AUTH_ENABLED:
+                return self._send(400, {"error": "authentication disabled (open mode)"})
             if path == "/api/login":
                 return self._login(self._body())
             if not self._authed():
@@ -698,6 +717,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._query(self._body())
             if path == "/api/colour-advice":
                 return self._colour_advice(self._body())
+            if path == "/api/login" and not AUTH_ENABLED:
+                return self._send(400, {"error": "authentication disabled (open mode)"})
             if path == "/api/logout":
                 return self._logout()
             if path == "/api/disconnect":
