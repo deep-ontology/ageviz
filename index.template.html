@@ -63,6 +63,10 @@
   #legend .chip{cursor:pointer;user-select:none;border-radius:5px}
   #legend .chip:hover{background:#223246}
   #legend .chip.off{opacity:.35;text-decoration:line-through}
+  .dropdown{position:relative}
+  .dd-menu{position:absolute;right:0;top:100%;margin-top:4px;background:#1d2a3a;border:1px solid var(--line);border-radius:6px;min-width:200px;z-index:40;box-shadow:0 6px 18px rgba(0,0,0,.45)}
+  .dd-menu button{display:block;width:100%;text-align:left;background:none;border:none;border-radius:0;padding:8px 12px;white-space:nowrap}
+  .dd-menu button:hover{background:#2a3848}
   #q-filter{width:190px}
   .dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:5px;vertical-align:middle}
   .dia{display:inline-block;width:8px;height:8px;background:var(--hyp);transform:rotate(45deg);margin-right:6px}
@@ -127,7 +131,6 @@
       <button id="btn-save-server" title="save these connection fields as a named server in the encrypted vault">💾 Save</button>
     </div>
     <div class="spacer"></div>
-    <button id="btn-png" title="download current canvas as PNG">Export PNG</button>
     <button id="btn-logout" title="end this login session (server-side)">Sign out</button>
   </header>
 
@@ -164,6 +167,14 @@
         </div>
         <input id="q-filter" placeholder="filter nodes (name / property)" title="dims nodes whose label or properties do not match">
         <button id="btn-clearview" class="muted" title="clear search, label filters and path highlighting">reset view</button>
+        <div class="dropdown">
+          <button id="btn-export" title="export the canvas or copy a link that restores this exact view">Export &#9662;</button>
+          <div class="dd-menu" id="dd-export" style="display:none">
+            <button id="btn-export-png" title="download the current canvas as a PNG image">Download PNG</button>
+            <button id="btn-export-svg" title="download the current graph as an SVG image">Download SVG</button>
+            <button id="btn-export-snap" title="copy a URL that restores this view (server, graph, filters, layout) on load — the password is never included">Copy shareable snapshot</button>
+          </div>
+        </div>
         <div class="spacer"></div>
         <button id="btn-colours" style="display:none" title="ask the configured vision model for better per-label colours">Improve colours</button>
         <span class="muted" id="hint">connect, then run a query</span>
@@ -226,7 +237,7 @@
   var state = {nodes:[], edges:[], allNodes:[], allEdges:[], net:null, nodeDS:null, edgeDS:null,
                posCache:{}, hiddenLabels:{}, hiddenEdges:{}, highlight:null, pathFrom:null, filter:"",
                sqlMode:false, graph:"", connected:false, caps:{node:500, edge:500},
-               user:"", vision:null, lastRows:null, lastColumns:[]};
+               user:"", vision:null, lastRows:null, lastColumns:[], pendingGraph:""};
   var $ = function(id){ return document.getElementById(id); };
   var LABEL_STYLE = {
     PROBLEM:{shape:"dot",color:"#4a90d9",size:20},
@@ -253,6 +264,100 @@
     {"title": "Hybrid: full-text + graph join", "desc": "tsvector text search in Postgres joined to graph neighbours", "mode": "hybrid",
      "text": "SET search_path = ag_catalog, public;\nWITH hits AS (\n  SELECT id FROM mytable WHERE tsv @@ to_tsquery('english', 'search & terms')\n)\nSELECT * FROM cypher('mygraph', $$ MATCH (a)-[e]->(b) RETURN a, e, b LIMIT 500 $$) AS (a agtype, e agtype, b agtype)\nWHERE (a->>'id')::bigint IN (SELECT id FROM hits);"}
   ];
+
+  // --- export & shareable snapshots (DAT-527) -------------------------------
+  // PNG: toDataURL on the live vis-network canvas.
+  // SVG: vis-network draws to canvas and has no SVG serializer, so the SVG is
+  //      built from the graph data itself (positions + per-label colours).
+  // Snapshot: view state -> JSON -> base64url in the #snap= hash, read back on
+  // page load. The password is NEVER serialized (credentials are not persisted
+  // client-side anywhere in this app).
+  function snapshotEncode(obj){
+    var b64 = btoa(unescape(encodeURIComponent(JSON.stringify(obj))));
+    return b64.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+  function snapshotDecode(str){
+    var b64 = String(str).replace(/-/g, "+").replace(/_/g, "/");
+    while(b64.length % 4){ b64 += "="; }
+    return JSON.parse(decodeURIComponent(escape(atob(b64))));
+  }
+  function buildSnapshot(){
+    var snap = {v:1,
+                server:{host:$("c-host").value.trim(), port:$("c-port").value.trim(),
+                        database:$("c-db").value.trim(), user:$("c-user").value.trim()},
+                graph:state.graph || $("c-graph").value,
+                query:$("query").value,
+                sqlMode:!!state.sqlMode,
+                filters:{q:state.filter, hiddenLabels:state.hiddenLabels, hiddenEdges:state.hiddenEdges},
+                layout:{}};
+    if(state.net){
+      var pos = state.net.getPositions();
+      for(var id in pos){ snap.layout[id] = {x:pos[id].x, y:pos[id].y}; }
+    }
+    return snap;
+  }
+  function applySnapshot(snap){
+    if(!snap || typeof snap !== "object") return false;
+    var s = snap.server || {};
+    if(s.host){ $("c-host").value = s.host; }
+    if(s.port){ $("c-port").value = s.port; }
+    if(s.database){ $("c-db").value = s.database; }
+    if(s.user){ $("c-user").value = s.user; }
+    if(typeof snap.query === "string" && snap.query){ $("query").value = snap.query; }
+    if(snap.sqlMode){ setSqlMode(true); }
+    var f = snap.filters || {};
+    if(typeof f.q === "string"){ state.filter = f.q; $("q-filter").value = f.q; }
+    if(f.hiddenLabels && typeof f.hiddenLabels === "object"){ state.hiddenLabels = f.hiddenLabels; }
+    if(f.hiddenEdges && typeof f.hiddenEdges === "object"){ state.hiddenEdges = f.hiddenEdges; }
+    if(snap.layout && typeof snap.layout === "object"){
+      for(var id in snap.layout){
+        var p = snap.layout[id];
+        if(p && typeof p.x === "number" && typeof p.y === "number"){ state.posCache[id] = {x:p.x, y:p.y}; }
+      }
+    }
+    if(snap.graph){ state.pendingGraph = snap.graph; }
+    return true;
+  }
+  function restoreSnapshotFromHash(){
+    var m = /(?:^|[#&])snap=([^&]+)/.exec(window.location.hash || "");
+    if(!m) return false;
+    try{ return applySnapshot(snapshotDecode(m[1])); }catch(e){ return false; }  // bad hash: ignore
+  }
+  function xmlEsc(s){
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;")
+                    .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+  function svgFromGraph(nodes, edges, positions, nodeColors, opts){
+    // nodes: [{id,label,nlabel}]  edges: [{from,to,etype}]  positions: {id:{x,y}}
+    // nodeColors: {label -> "#rrggbb"} (missing labels fall back to a default).
+    var W = (opts && opts.width) || 1200, H = (opts && opts.height) || 800;
+    var R = 9, pad = 30;
+    var used = nodes.filter(function(n){ return positions[String(n.id)]; });
+    var xs = used.map(function(n){ return positions[String(n.id)].x; });
+    var ys = used.map(function(n){ return positions[String(n.id)].y; });
+    var minX = xs.length ? Math.min.apply(null, xs) : 0, maxX = xs.length ? Math.max.apply(null, xs) : 1;
+    var minY = ys.length ? Math.min.apply(null, ys) : 0, maxY = ys.length ? Math.max.apply(null, ys) : 1;
+    var sw = (maxX - minX) || 1, sh = (maxY - minY) || 1;
+    var sx = (W - 2*pad) / sw, sy = (H - 2*pad) / sh, s = Math.min(sx, sy);
+    function px(n){ return pad + (positions[String(n.id)].x - minX) * s; }
+    function py(n){ return pad + (positions[String(n.id)].y - minY) * s; }
+    var out = ['<svg xmlns="http://www.w3.org/2000/svg" width="' + W + '" height="' + H + '" viewBox="0 0 ' + W + ' ' + H + '">',
+               '<rect width="100%" height="100%" fill="#0d1117"></rect>'];
+    edges.forEach(function(e){
+      var a = null, b = null;
+      nodes.forEach(function(n){ if(String(n.id) === String(e.from)) a = n; if(String(n.id) === String(e.to)) b = n; });
+      if(!a || !b || !positions[String(a.id)] || !positions[String(b.id)]) return;
+      out.push('<line x1="' + px(a) + '" y1="' + py(a) + '" x2="' + px(b) + '" y2="' + py(b) + '" stroke="#3d4f66" stroke-width="1.5"></line>');
+    });
+    nodes.forEach(function(n){
+      if(!positions[String(n.id)]) return;
+      var fill = nodeColors[n.nlabel] || "#4a90d9";
+      out.push('<circle cx="' + px(n) + '" cy="' + py(n) + '" r="' + R + '" fill="' + fill + '" stroke="#0b1119" stroke-width="1.5"></circle>');
+      out.push('<text x="' + px(n) + '" y="' + (py(n) - R - 4) + '" fill="#c9d4e2" font-size="11" font-family="sans-serif" text-anchor="middle">' + xmlEsc(n.label) + '</text>');
+    });
+    out.push('</svg>');
+    return out.join("");
+  }
 
   function status(text, cls){ var e=$("s-conn"); e.textContent=text; e.className=cls||""; }
   function setErr(msg, cls){ var e=$("s-err"); e.textContent = msg ? ("⚠ " + msg) : ""; e.className = cls || ""; }
@@ -290,6 +395,14 @@
         var o=document.createElement("option"); o.value=g; o.textContent=g;
         if(g===j.graph) o.selected=true; sel.appendChild(o);
       });
+      // DAT-527: a restored snapshot may pin a specific graph — select it
+      // ahead of the automatic first run.
+      if(state.pendingGraph){
+        for(var pi=0;pi<sel.options.length;pi++){
+          if(sel.options[pi].value===state.pendingGraph){ sel.value=state.pendingGraph; state.graph=state.pendingGraph; break; }
+        }
+        state.pendingGraph="";
+      }
       var mv = j.server_version || {};
       var sv = state.serverCfg || {};
       var hst = cfg.host || sv.host || "?";
@@ -675,6 +788,8 @@
 
   function styledNode(n, st){
     var o = {id:String(n.id), label:n.label, shape:n.shape, size:n.size, title:n.title};
+    var cached = state.posCache[String(n.id)];   // DAT-527: restored snapshot layout
+    if(cached){ o.x = cached.x; o.y = cached.y; }
     if(st === "dim"){
       o.color = {background:"#16202c", border:"#2a3848"};
       o.font = {color:"#44536a", size:11};
@@ -929,12 +1044,48 @@
     $("btn-sqlmode").style.color = state.sqlMode ? "var(--accent)" : "";
   }
   $("btn-sqlmode").onclick = function(){ setSqlMode(!state.sqlMode); };
-  $("btn-png").onclick = function(){
+  // DAT-527: Export dropdown wiring (PNG / SVG / shareable snapshot).
+  $("btn-export").onclick = function(ev){
+    ev.stopPropagation();
+    var m = $("dd-export");
+    m.style.display = (m.style.display === "block") ? "none" : "block";
+  };
+  document.addEventListener("click", function(ev){
+    if(ev.target.closest && !ev.target.closest("#btn-export") && !ev.target.closest("#dd-export")){
+      $("dd-export").style.display = "none";
+    }
+  });
+  $("btn-export-png").onclick = function(){
+    $("dd-export").style.display = "none";
     if(!state.net) return;
     var canvas = $("cy").querySelector("canvas");
     if(!canvas) return;
     var a=document.createElement("a"); a.download="ageviz-graph.png";
     a.href=canvas.toDataURL("image/png"); a.click();
+  };
+  $("btn-export-svg").onclick = function(){
+    $("dd-export").style.display = "none";
+    if(!state.net || !state.allNodes.length) return;
+    var colours = {};
+    state.allNodes.forEach(function(n){ colours[n.nlabel] = currentColorOf(n.nlabel); });
+    var svg = svgFromGraph(state.allNodes, state.allEdges, state.net.getPositions(), colours, {});
+    var blob = new Blob([svg], {type:"image/svg+xml"});
+    var a = document.createElement("a");
+    a.download = "ageviz-graph.svg";
+    a.href = URL.createObjectURL(blob);
+    a.click();
+    setTimeout(function(){ URL.revokeObjectURL(a.href); }, 2000);
+  };
+  $("btn-export-snap").onclick = function(){
+    $("dd-export").style.display = "none";
+    var link = window.location.origin + window.location.pathname +
+               "#snap=" + snapshotEncode(buildSnapshot());
+    var done = function(){ $("hint").textContent = "snapshot link copied"; };
+    if(navigator.clipboard && navigator.clipboard.writeText){
+      navigator.clipboard.writeText(link).then(done).catch(function(){ window.prompt("Copy the snapshot link:", link); });
+    } else {
+      window.prompt("Copy the snapshot link:", link);
+    }
   };
   $("btn-colours").onclick = function(){
     if(!state.nodes.length) return;
@@ -1045,6 +1196,9 @@
   });
 
   tab("graph");
+  // DAT-527: a #snap= hash restores server fields, query, filters and node
+  // layout before anything auto-connects, so the view comes back as shared.
+  restoreSnapshotFromHash();
   fetch("/api/meta").then(function(r){return r.json();}).then(function(m){
     if(m.caps){ state.caps = {node:m.caps.graph_node_cap||500, edge:m.caps.graph_edge_cap||500}; }
     // The advisor is opt-in server-side: no AGEVIZ_VISION_URL/MODEL, no button.

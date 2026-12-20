@@ -118,8 +118,11 @@ class TestExamplesPanelWiring(unittest.TestCase):
 
     def test_no_click_chain_to_the_run_button(self):
         # loading an example must not end in a programmatic click on Run
+        # (DAT-527 removed the old btn-png anchor this test used to bound the
+        # scanned region with — pin the example functions directly instead)
         self.assertNotIn('$("btn-run").click', self.js)
-        self.assertNotIn(".click()", self.js.split("btn-png")[0].split("var EXAMPLES")[1])
+        for fn_name in ("renderExamples", "loadExample", "adaptExample"):
+            self.assertNotIn(".click()", js_function(self.js, fn_name))
 
     def test_old_auto_running_example_buttons_removed(self):
         self.assertNotIn("data-q=", self.tpl)
