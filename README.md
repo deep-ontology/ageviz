@@ -36,6 +36,31 @@ from the tag (e.g. `0.1.1`).
 
 Open <http://localhost:8000>, enter host / port / database / user / password, click **Connect**, then **Run**.
 
+### Run from source
+
+```bash
+# Python 3.9+; psycopg2-binary is the only non-stdlib runtime dep that matters,
+# plus the auth/vault extras (all pinned in the Dockerfile):
+pip install psycopg2-binary==2.9.9 argon2-cffi==25.1.0 bcrypt==5.1.0 cryptography==51.0.1
+python3 build_html.py   # inlines vendor/vis-network.min.js into index.html
+python3 app.py          # serves http://localhost:8000
+```
+
+### Point AGEViz at your AGE server
+
+The viewer itself is stateless — it connects out to PostgreSQL with the Apache AGE
+extension. Tell it where that server lives with `AGEV_HOST` (server address) and
+`AGEV_PORT` (the PostgreSQL/AGE port, `5432` unless you remapped it):
+
+```bash
+AGEV_HOST=age-db.internal AGEV_PORT=5432 AGEV_DB=postgres AGEV_GRAPH=my_graph python3 app.py
+```
+
+`AGEV_HOST`/`AGEV_PORT` prefill the connect form and enable auto-connect (password
+stays empty until you type it). The viewer's own HTTP port is `PORT` (default
+`8000`) — don't confuse the two. See [Configuration](#configuration) for every
+variable, and [docs/FAQ.md](docs/FAQ.md) for troubleshooting.
+
 Optional server-side defaults (so the password never touches the browser):
 
 ```bash
@@ -59,6 +84,18 @@ docker run -p 8000:8000 \
   1 000 rows on every query path (Cypher, raw SQL, graph listing) — over-limit results are clamped with a
   `truncated` notice, never an error. The graph view draws at most 500 nodes / 500 edges and shows a
   "showing N of M" banner. `GET /api/meta` publishes the live values (`caps.py` is the single source of truth).
+
+## How AGEViz compares
+
+| | AGEViz | pgAdmin 4 | Neo4j Browser | GraphDB Workbench |
+|---|---|---|---|---|
+| **Scope** | Apache AGE graph viewer: Cypher in, drawn graph out | General PostgreSQL server administration | Console for Neo4j databases only | RDF / SPARQL triple-store workbench (Ontotext GraphDB) |
+| **AGE support** | First-class — native agtype vertices/edges/paths, AGE 1.5–1.7 | Runs `cypher()` as SQL, results only as text tables — no graph rendering | None — speaks Neo4j's Bolt protocol, cannot reach PostgreSQL | None — targets RDF stores, not AGE property graphs |
+| **Price** | Free, Apache-2.0 | Free (PostgreSQL Licence) | Free (Community; Enterprise features paid) | Free tier; commercial licences above it |
+| **Self-host** | Yes — one stateless container, zero external services | Yes — desktop app or server deployment | Served by the Neo4j database itself | Yes — Docker / Kubernetes |
+
+*(the table at the top of this file is a different cut: which stock AGE viewers
+actually draw `MATCH ... RETURN a, e, b` — AGEViz is the only one here that does.)*
 
 ## Requirements
 
@@ -162,6 +199,11 @@ python3 build_html.py          # inlines vis-network into index.html
 python3 -m unittest discover -s tests -v
 python3 app.py                 # http://localhost:8000
 ```
+
+## FAQ
+
+See [docs/FAQ.md](docs/FAQ.md) — connection errors, halfvec/vector column display,
+auth modes, Kubernetes deployment, exporting the graph, and result caps.
 
 ## Licence
 
