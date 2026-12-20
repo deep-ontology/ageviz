@@ -63,7 +63,7 @@ docker run -p 8000:8000 \
 ## Requirements
 
 - PostgreSQL 17, 18 or 19 (with the AGE extension installed)
-- Apache AGE 1.5 / 1.6 / 1.7 — see the compatibility matrix in [docs/compatibility.md](docs/compatibility.md) *(tracked: PG 19 support depends on an upstream AGE release; latest stable AGE 1.7.0 targets PG 18)*
+- Apache AGE 1.5 / 1.6 / 1.7 — see the compatibility matrix in [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) *(tracked: PG 19 support depends on an upstream AGE release; latest stable AGE 1.7.0 targets PG 18)*
 
 ## Configuration
 
