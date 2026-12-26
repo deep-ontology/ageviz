@@ -46,10 +46,13 @@ Expected failing tests (verified locally on 2026-12-26, suite otherwise green):
 - `tests.test_parsers.TestParserEdgeCases.test_agtype_path_with_comma_inside_property_string` — ERROR
 
 CI effect: the `test` job (unit tests under coverage) goes red. The `matrix`
-job goes red too: with mutation A, `parse_agtype` returns raw strings instead
-of dicts for live agtype vertices, so `test_vertex_agtype_roundtrip` in
-tests/test_age_integration.py errors as well. Any red run is the proof; link
-it in the ticket and delete the branch.
+job goes red too, but through `test_path_agtype_roundtrip`, NOT
+`test_vertex_agtype_roundtrip`: a path's agtype array carries NESTED
+`::vertex`/`::edge` suffixes that only the full suffix strip (regex 1)
+removes. A lone vertex keeps a TRAILING `::vertex`, which the second regex
+(`::type$`) still strips — so the single-vertex roundtrip SURVIVES mutation
+A (verified live 2026-12-26, r2). The path test exists to close that gap.
+Any red run is the proof; link it in the ticket and delete the branch.
 
 ## Mutation B — break RETURN arity (naive comma split)
 

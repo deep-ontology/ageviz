@@ -32,14 +32,16 @@ Image availability was checked against Docker Hub on 2026-12-26
 CI runs the unittest suite under `coverage` and fails below the floor:
 
     coverage run --include="app.py,caps.py" -m unittest discover -s tests
-    coverage report --fail-under=86
+    coverage report --precision=2 --fail-under=85
 
-- **Gate: 86%** (`coverage==7.18.0`).
-- Measured on 2026-12-26: **86.56%** (741 of 856 statements in `app.py` +
+- **Gate: 85% at `--precision=2`** (`coverage==7.18.0`).
+- Measured on 2026-12-26: **86.57%** (741 of 856 statements in `app.py` +
   `caps.py` under the full unittest suite; `caps.py` 100%, `app.py` 86%).
-- The gate sits just below the measured value on purpose: any real loss of
-  covered statements fails the build, while acceptable non-source churn
-  (docstrings, etc.) does not.
+- The gate sits 1.57pp below the measured value: a buffer for dependency /
+  Python-version drift; a real loss of covered statements beyond the buffer
+  fails the build. `--precision=2` matters: coverage.py compares the ROUNDED
+  total, so at the default precision 0 a measured 85.5% would display (and
+  pass) as 86.
 - Note: the live-AGE integration module skips without a server, so the
   coverage number is identical with or without AGE reachable.
 

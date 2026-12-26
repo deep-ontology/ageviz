@@ -37,7 +37,9 @@ class TestBrowserSmoke(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         if not _app_up():
-            raise unittest.SkipTest(
+            # RuntimeError, not SkipTest: an all-skipped unittest run exits 0,
+            # which would ship the smoke job green with a dead app (r2 fix).
+            raise RuntimeError(
                 f"no AGEViz at {BASE_URL} — start app.py (see module docstring)"
             )
         cls.playwright = sync_playwright().start()
@@ -64,7 +66,8 @@ class TestBrowserSmoke(unittest.TestCase):
         self.page.fill(
             '[data-testid="query-input"]', "MATCH (a)-[e]->(b) RETURN a, e, b LIMIT 200"
         )
-        self.page.click('[data-testid="run-button"]')
+        with self.page.expect_response("**/api/query", timeout=TIMEOUT_MS):
+            self.page.click('[data-testid="run-button"]')
         self.page.wait_for_function(
             "document.querySelector('[data-testid=\"row-count\"]').textContent === '3 rows'",
             timeout=TIMEOUT_MS,
@@ -78,6 +81,10 @@ class TestBrowserSmoke(unittest.TestCase):
         self.assertIsNotNone(box)
         self.assertGreater(box["width"], 0)
         self.assertGreater(box["height"], 0)
+        # vis-network sizes a canvas even with zero nodes — assert the hint
+        self.assertEqual(
+            self.page.locator("#hint").text_content().strip(), "4 nodes · 3 edges"
+        )
 
     def test_row_count_matches_seed(self):
         self.assertEqual(
@@ -97,7 +104,8 @@ class TestBrowserSmoke(unittest.TestCase):
 
     def test_run_button_requeries(self):
         self.page.fill('[data-testid="query-input"]', "MATCH (n) RETURN n LIMIT 10")
-        self.page.click('[data-testid="run-button"]')
+        with self.page.expect_response("**/api/query", timeout=TIMEOUT_MS):
+            self.page.click('[data-testid="run-button"]')
         self.page.wait_for_function(
             "document.querySelector('[data-testid=\"row-count\"]').textContent === '4 rows'",
             timeout=TIMEOUT_MS,

@@ -171,7 +171,7 @@ class TestParserEdgeCases(unittest.TestCase):
 
     # --- RETURN arity: null and quoted names -----------------------------------
 
-    def test_return_null_bare_is_positional_name(self):
+    def test_return_null_bare_yields_name_null(self):
         self.assertEqual(return_columns("MATCH (n) RETURN null"), ["null"])
 
     def test_return_null_aliased(self):

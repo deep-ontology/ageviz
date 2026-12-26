@@ -1,7 +1,8 @@
 """DAT-529: live Apache AGE integration test (skips cleanly without a server).
 
 Enabled by AGEV_TEST_AGE=1. Points at 127.0.0.1:5432 by default, which is what
-the CI service container maps. Locally, point it at any AGE server:
+the CI service container maps. Locally, point it at any AGE server (it only
+creates/drops its own 'ageviz_ci_test' graph, never 'demo'):
 
     AGEV_TEST_AGE=1 AGEV_TEST_PGPORT=15432 python -m unittest tests.test_age_integration -v
 
@@ -17,7 +18,10 @@ import psycopg2
 
 import app
 
-GRAPH = "demo"  # scripts/seed_graph.sql creates this graph
+# Dedicated test graph: this module DROPs and re-creates it every run, so it
+# must never be the shipped 'demo' graph (pointing the module at a real
+# server would otherwise destroy demo data). r2 fix.
+GRAPH = "ageviz_ci_test"
 VERTEX_COUNT = 4
 EDGE_COUNT = 3
 
@@ -66,11 +70,14 @@ class TestAgeIntegration(unittest.TestCase):
         cur = cls.conn.cursor()
         # Idempotent re-seed: drop the demo graph if a previous run left it.
         cur.execute(
-            "DO $$ BEGIN PERFORM ag_catalog.drop_graph('demo', true);"
-            " EXCEPTION WHEN undefined_object OR invalid_schema_name THEN NULL; END $$;"
+            "DO $$ BEGIN PERFORM ag_catalog.drop_graph(%s, true);"
+            " EXCEPTION WHEN undefined_object OR invalid_schema_name THEN NULL; END $$;",
+            (GRAPH,),
         )
         with open(os.path.join(os.path.dirname(__file__), "..", "scripts", "seed_graph.sql")) as f:
-            cur.execute(f.read())
+            seed = f.read()
+        assert "'demo'" in seed, "seed_graph.sql graph token drifted"
+        cur.execute(seed.replace("'demo'", f"'{GRAPH}'"))
         cls.server_version = {}
         try:
             cur.execute("SELECT extversion FROM pg_extension WHERE extname='age'")
@@ -99,3 +106,16 @@ class TestAgeIntegration(unittest.TestCase):
         self.assertEqual(len(people), 2)
         self.assertEqual(sorted(p["properties"]["name"] for p in people),
                          ["Ada Lovelace", "Charles Babbage"])
+
+    def test_path_agtype_roundtrip(self):
+        # A path's agtype array carries NESTED ::vertex/::edge suffixes that
+        # only the full suffix strip (parse_agtype regex 1) removes — the
+        # trailing ::type strip alone cannot (break-proof Mutation A red here).
+        rows = _cypher(self.conn, "MATCH p=()-[]->() RETURN p LIMIT 3")
+        self.assertEqual(len(rows), 3)
+        for (raw,) in rows:
+            path = app.parse_agtype(raw)
+            self.assertIsInstance(path, list)
+            self.assertEqual(len(path), 3)  # vertex, edge, vertex
+            self.assertIn("start_id", path[1])
+            self.assertIn("end_id", path[1])
