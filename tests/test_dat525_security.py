@@ -790,7 +790,7 @@ class TestCypherModeEndToEnd(_GuardEnv):
         self.assertEqual(executed[0], "BEGIN READ ONLY")
         self.assertEqual(executed[-1], "ROLLBACK")
         sql = executed[1]
-        words, seps, quoted_calls, tail_dirty, _dollar_bodies = app._scan_sql(sql)
+        words, seps, quoted_calls, tail_dirty, _dollar_bodies, _quote_bodies = app._scan_sql(sql)
         self.assertEqual(seps, [])  # single statement
         self.assertFalse(tail_dirty)
         self.assertIn("$_", sql)  # random tag present
@@ -1522,6 +1522,141 @@ class TestR4StrictCl(unittest.TestCase):
                 return default
 
         self.assertIsNone(app._strict_cl(H()))
+
+
+class TestR5QuoteBodies(unittest.TestCase):
+    """DAT-525 r5 (panel r4 S1/S2/S4): single-quoted / E'' cypher bodies.
+
+    Panel r4 claimed a LIVE bypass via cypher('g','RETURN lo_export(1)').
+    Adjudicated on real AGE 1.6.0 (scratch/dat525_r5_before.log @3300eb7):
+    the guard did pass these payloads (latent gap — _scan_sql captured only
+    dollar bodies), but AGE itself rejects ANY non-dollar-quoted cypher body
+    with "a dollar-quoted string constant is expected", even a benign one,
+    so nothing executed.  The fix closes the latent gap (defense in depth).
+    The panel's dollar-body ts_stat/crosstab claim was refuted outright:
+    the r4 guard already rejects them (FORBIDDEN_CYPHER_FUNCS derives from
+    FORBIDDEN_QWORDS, which gained TS_STAT/CROSSTAB in r4).
+    """
+
+    def _rejects(self, sql, word):
+        with self.assertRaises(ValueError, msg=repr(sql[:90])) as ctx:
+            app._query_guard(sql)
+        self.assertIn(word, str(ctx.exception))
+
+    def test_r5_sq_lo_export(self):
+        self._rejects(
+            "SELECT * FROM cypher('demo', 'RETURN lo_export(1, ''/tmp/x'')') AS (a agtype)",
+            "lo_export",
+        )
+
+    def test_r5_sq_lo_import(self):
+        self._rejects(
+            "SELECT * FROM cypher('demo', 'RETURN lo_import(''/etc/passwd'')') AS (a agtype)",
+            "lo_import",
+        )
+
+    def test_r5_sq_pg_read_file(self):
+        self._rejects(
+            "SELECT * FROM cypher('demo', 'RETURN pg_read_file(''/etc/hostname'')') AS (a agtype)",
+            "pg_read_file",
+        )
+
+    def test_r5_sq_pg_reload_conf(self):
+        self._rejects(
+            "SELECT * FROM cypher('demo', 'RETURN pg_catalog.pg_reload_conf()') AS (a agtype)",
+            "pg_reload_conf",
+        )
+
+    def test_r5_sq_ts_stat(self):
+        self._rejects(
+            "SELECT * FROM cypher('demo', 'RETURN ts_stat(''SELECT 1'')') AS (a agtype)",
+            "ts_stat",
+        )
+
+    def test_r5_sq_crosstab(self):
+        self._rejects(
+            "SELECT * FROM cypher('demo', 'RETURN crosstab(''SELECT 1'')') AS (a agtype)",
+            "crosstab",
+        )
+
+    def test_r5_explain_sq_lo_export(self):
+        # outer scan sees the full SQL incl. EXPLAIN prefix -> body scanned
+        self._rejects(
+            "EXPLAIN SELECT * FROM cypher('demo', 'RETURN lo_export(1, ''/tmp/x'')') AS (a agtype)",
+            "lo_export",
+        )
+
+    def test_r5_e_string_body(self):
+        self._rejects(
+            "SELECT * FROM cypher('demo', E'RETURN pg_reload_conf()') AS (a agtype)",
+            "pg_reload_conf",
+        )
+
+    def test_r5_doubled_quote_body(self):
+        self._rejects(
+            "SELECT * FROM cypher('demo', 'RETURN lo_export(1) ''') AS (a agtype)",
+            "lo_export",
+        )
+
+    def test_r5_quoted_cypher_call_sq_body(self):
+        self._rejects(
+            "SELECT * FROM \"cypher\"('demo', 'RETURN pg_sleep(10)') AS (a agtype)",
+            "pg_sleep",
+        )
+
+    def test_r5_benign_sq_body_passes_guard(self):
+        # AGE rejects it engine-side, but the GUARD must not false-positive
+        app._query_guard("SELECT * FROM cypher('demo', 'MATCH (n) RETURN count(n)') AS (a agtype)")
+
+    def test_r5_non_cypher_literal_not_scanned(self):
+        # quote bodies are only scanned when cypher() is called; a plain
+        # string literal naming a forbidden word is data, not code.
+        app._query_guard("SELECT 'lo_export' AS label")
+        app._query_guard("SELECT 'pg_reload_conf' AS label")
+
+    def test_r5_scan_sql_captures_quote_bodies(self):
+        words, seps, quoted_calls, tail_dirty, dollar_bodies, quote_bodies = app._scan_sql(
+            "SELECT * FROM cypher('demo', 'RETURN 1') AS (a agtype)"
+        )
+        self.assertIn("demo", quote_bodies)
+        self.assertIn("RETURN 1", quote_bodies)
+        self.assertEqual(seps, [])
+        self.assertFalse(tail_dirty)
+
+    def test_r5_unterminated_quote_not_captured(self):
+        # an unterminated literal captures no body (j == n); the malformed
+        # SQL is the engine's problem, parity with pre-r5 behaviour.
+        _w, _s, _q, _tail, _d, quote_bodies = app._scan_sql(
+            "SELECT * FROM cypher('demo', 'RETURN 1)"
+        )
+        self.assertIn("demo", quote_bodies)
+        self.assertNotIn("RETURN 1", quote_bodies)
+
+    def test_r5_file_read_family_denied_plain_sql(self):
+        # live @3300eb7: pg_read_file returned /etc/hostname (200) and
+        # pg_ls_dir listed PGDATA (200) — confidentiality, not writes.
+        for fn in (
+            "pg_read_file('/etc/hostname')",
+            "pg_read_binary_file('/etc/hostname')",
+            "pg_ls_dir('.')",
+            "pg_stat_file('postgresql.conf')",
+            "pg_ls_logdir()",
+            "pg_ls_waldir()",
+            "pg_ls_tmpdir()",
+            "pg_ls_archive_statusdir()",
+        ):
+            with self.assertRaises(ValueError, msg=fn):
+                app._query_guard("SELECT " + fn)
+
+    def test_r5_file_read_family_denied_in_cypher_bodies(self):
+        self._rejects(
+            "SELECT * FROM cypher('demo', $$ RETURN pg_read_file('/etc/hostname') $$) AS (a agtype)",
+            "pg_read_file",
+        )
+        self._rejects(
+            "SELECT * FROM cypher('demo', 'RETURN pg_ls_dir(''.'')') AS (a agtype)",
+            "pg_ls_dir",
+        )
 
 
 if __name__ == "__main__":

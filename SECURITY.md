@@ -111,21 +111,37 @@ read.
   plain string in an odd backslash run is refused (fail-closed, r4 note 3).
 - Cypher bodies get their own side-effect function scan (`_cypher_func_guard`):
   a cypher `RETURN` can call SQL functions — `RETURN pg_catalog.pg_reload_conf()`
-  executed live before the fix — and the body sits inside the dollar-quoted
-  literal where the SQL word scan cannot see it. The function-shaped subset of
+  executed live before the fix — and the body sits inside a quoted literal
+  where the SQL word scan cannot see it. The function-shaped subset of
   the denylist above is matched anywhere in the raw cypher text (fail-closed:
   a name inside a cypher string literal is also rejected). This applies in
   BOTH modes: in SQL mode a direct `SELECT * FROM cypher('g', $$…$$)` call is
   detected (plain or quoted `cypher`) and each dollar-quoted body is scanned
   the same way (r4 — r3 only guarded the cypher-mode branch, so SQL mode
-  bypassed it). Cypher DML words are deliberately NOT in this subset — they
-  remain the rollback-contained residual below.
+  bypassed it). Since r5, when `cypher()` is called, the raw contents of every
+  closed single-quoted / `E''` literal are scanned too (panel r4 S1). This
+  closes a LATENT gap, not an open bypass: AGE 1.6.0 itself rejects any
+  non-dollar-quoted cypher body with "a dollar-quoted string constant is
+  expected" — live-verified for attack AND benign payloads
+  (`scratch/dat525_r5_before.log`) — so single-quoted bodies never executed on
+  this engine; the guard no longer depends on that engine behaviour (defense
+  in depth). Benign trade-off: with `cypher()` present, a string literal that
+  merely names a forbidden function is refused even as data. Cypher DML words
+  are deliberately NOT in this subset — they remain the rollback-contained
+  residual below.
 - SQL-in-literal execution beyond `*_to_xml`: `ts_stat`/`ts_rewrite` and
   tablefunc's `crosstab`/`crosstab_hash`/`connectby` also execute SQL supplied
   as a literal and are denied (r4 — `ts_stat($$SELECT … pg_reload_conf() …$$)`
   ran live before the fix). The side-effect denylist is still NOT exhaustive;
-  the durable containment is a dedicated non-superuser read role (follow-up
-  ticket; see [Hardening checklist](#hardening-checklist)).
+  the durable containment is a dedicated non-superuser read role (DAT-727;
+  see [Hardening checklist](#hardening-checklist)).
+- Server file-read / directory-listing functions are denied (r5):
+  `pg_read_file`, `pg_read_binary_file`, `pg_ls_dir`, `pg_stat_file` and the
+  `pg_ls_logdir`/`pg_ls_waldir`/`pg_ls_tmpdir`/`pg_ls_archive_statusdir`
+  variants. These are superuser-only confidentiality reads a read-only
+  transaction permits — live @3300eb7, `SELECT pg_read_file('/etc/hostname')`
+  returned the container hostname and `pg_ls_dir('.')` listed PGDATA through
+  the guard (panel r4 S1 named `pg_read_file`; the family was added with it).
 - Cypher-mode DML on existing labels (`SET` / `DELETE` / `DETACH DELETE`) is
   not rejected by the SQL guard: the cypher body sits inside a dollar-quoted
   literal, which a SQL lexer cannot parse as cypher. AGE executes those writes

@@ -652,10 +652,23 @@ FORBIDDEN_QWORDS = frozenset(
         "CROSSTAB",
         "CROSSTAB_HASH",
         "CONNECTBY",
+        # DAT-525 r5 (panel r4 S1 named pg_read_file): server file-read /
+        # directory-listing family — superuser-only confidentiality reads a
+        # read-only txn permits (live @3300eb7: pg_read_file('/etc/hostname')
+        # returned the container hostname, pg_ls_dir('.') listed PGDATA).
+        # Information disclosure, not a write — denied on the superuser conn.
+        "PG_READ_FILE",
+        "PG_READ_BINARY_FILE",
+        "PG_LS_DIR",
+        "PG_STAT_FILE",
+        "PG_LS_LOGDIR",
+        "PG_LS_WALDIR",
+        "PG_LS_TMPDIR",
+        "PG_LS_ARCHIVE_STATUSDIR",
         # DAT-525 r4 (cursor r3 note 2): more non-transactional side effects
         # a read-only txn permits and ROLLBACK does not undo.  This list is
         # NOT exhaustive — the durable fix is a non-superuser read role
-        # (tracked as a follow-up; see SECURITY.md hardening checklist).
+        # (DAT-727; see SECURITY.md hardening checklist).
         "PG_SWITCH_WAL",
         "PG_CREATE_RESTORE_POINT",
         "PG_PROMOTE",
@@ -776,13 +789,17 @@ def _skip_ws_comments(text, i):
 def _scan_sql(text):
     """PostgreSQL-faithful lexing for the read-only guard.
 
-    Returns (words, seps, quoted_calls, tail_dirty, dollar_bodies):
+    Returns (words, seps, quoted_calls, tail_dirty, dollar_bodies, quote_bodies):
       words        [(word, at_statement_start)] outside literals/comments
       seps         positions of ';' outside literals/comments
       quoted_calls names of "..." identifiers directly followed by '('
       tail_dirty   a token occurs after the last ';'
       dollar_bodies contents of each $tag$...$tag$ literal (for the cypher
                    side-effect scan when the SQL calls cypher())
+      quote_bodies raw contents of each closed '...' / E'...' literal (r5:
+                   scanned the same way when the SQL calls cypher() —
+                   defense in depth; AGE 1.6.0 itself requires a dollar-quoted
+                   cypher body, live-verified in DAT-525 r5)
 
     Matches PostgreSQL on the forms the reviews missed: plain '...' strings
     (backslash is an ordinary character, '' doubling, but an ODD backslash
@@ -795,7 +812,7 @@ def _scan_sql(text):
     (UESCAPE can set any escape character) and non-ASCII characters outside
     literals/comments (é$$ is one identifier, $é$ a valid tag in PostgreSQL).
     """
-    words, seps, quoted_calls, dollar_bodies = [], [], [], []
+    words, seps, quoted_calls, dollar_bodies, quote_bodies = [], [], [], [], []
     i, n = 0, len(text)
     stmt_start = True
     depth = 0  # nested /* */ comment depth
@@ -876,6 +893,11 @@ def _scan_sql(text):
                         break
                 if k < n and text[k] == "(":
                     quoted_calls.append(text[i + 1 : j])
+            if ch == "'" and j < n:  # closed single-quoted literal (r5)
+                # Raw contents (escapes/doubling left as-is) for the cypher
+                # side-effect scan; the guard only reads it when cypher() is
+                # called, so ordinary string data is never word-scanned.
+                quote_bodies.append(text[i + 1 : j])
             i = j + 1 if j < n else n
             ev_end = i
             stmt_start = False
@@ -921,7 +943,7 @@ def _scan_sql(text):
             ev_end = i + 1
         i += 1
     tail_dirty = bool(seps) and ev_end > seps[-1]
-    return words, seps, quoted_calls, tail_dirty, dollar_bodies
+    return words, seps, quoted_calls, tail_dirty, dollar_bodies, quote_bodies
 
 
 def _explain_inner(sql):
@@ -983,7 +1005,7 @@ def _query_guard(sql):
     - leading keywords outside the read-shaped allowlist (EXPLAIN [ANALYZE]
       must wrap an allowlisted statement).
     """
-    words, seps, quoted_calls, tail_dirty, dollar_bodies = _scan_sql(sql)
+    words, seps, quoted_calls, tail_dirty, dollar_bodies, quote_bodies = _scan_sql(sql)
     if seps and (len(seps) > 1 or tail_dirty):
         raise ValueError("read-only mode: exactly one statement per request")
     # word check
@@ -998,20 +1020,26 @@ def _query_guard(sql):
         if name.upper() in FORBIDDEN_QWORDS:
             raise ValueError(f"read-only mode: quoted {name!r} is not allowed in queries")
     # DAT-525 r4 (cursor r3 blocker 3): SQL mode can call cypher() directly,
-    # and the body sits in a dollar-quoted literal the word scan skips.  When
-    # the SQL calls cypher (plain or quoted), scan each dollar body for
-    # side-effect SQL functions — the same check cypher mode applies.
+    # and the body sits in a quoted literal the word scan skips.  When the
+    # SQL calls cypher (plain or quoted), scan each body for side-effect SQL
+    # functions — the same check cypher mode applies.  r5 (panel r4 S1):
+    # single-quoted / E'' bodies are scanned too.  AGE 1.6.0 itself rejects
+    # a non-dollar-quoted cypher body ("a dollar-quoted string constant is
+    # expected", live-verified even for a benign body), so this closes a
+    # LATENT guard gap — defense in depth, not an open bypass on this engine.
     calls_cypher = any(w.upper() == "CYPHER" for w, _ in words) or any(
         n.upper() == "CYPHER" for n in quoted_calls
     )
     if calls_cypher:
-        for body in dollar_bodies:
+        for body in dollar_bodies + quote_bodies:
             _cypher_func_guard(body)
     if not words:
         raise ValueError("read-only mode: no statement keyword found")
     first = words[0][0].upper()
     if first == "EXPLAIN":
-        inner_words, _, _, _, _ = _scan_sql(_explain_inner(sql))
+        # Bodies need no re-scan here: the outer _scan_sql above already
+        # captured them from the full SQL (EXPLAIN prefix included).
+        inner_words, _, _, _, _, _ = _scan_sql(_explain_inner(sql))
         if not inner_words or inner_words[0][0].upper() not in _READ_KEYWORDS:
             raise ValueError("read-only mode: EXPLAIN needs an inner read-shaped statement")
     elif first not in _READ_KEYWORDS:
