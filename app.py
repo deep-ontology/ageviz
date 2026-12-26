@@ -51,7 +51,12 @@ LOGIN_BACKOFF_CAP = 900  # seconds
 
 
 class _BodyTooLarge(Exception):
-    """Request body above MAX_BODY (DAT-525) — answered 413, body never read."""
+    """Content-Length over MAX_BODY: answered 413 without reading the socket."""
+
+
+class _BadLength(Exception):
+    """Unparseable or negative Content-Length (DAT-525 r2, B4): answered 400
+    with the connection closed (framing untrustworthy)."""
 
 
 # --- request hardening (DAT-525) ---------------------------------------------
@@ -65,6 +70,10 @@ CSRF_COOKIE = "agev_csrf"
 RATE_LIMIT = int(os.environ.get("AGEV_RATE_LIMIT", "120"))  # requests per window
 RATE_WINDOW = 60.0  # seconds
 RATE_BUCKETS = {}  # ip -> [window_start, count]
+# Hard cap on the bucket map itself (DAT-525 r2, note B): stale buckets are
+# pruned at the limit, and beyond that the oldest-inserted bucket is evicted,
+# so a flood of distinct IPs cannot grow the map without bound.
+RATE_BUCKET_CAP = 4096
 # Request-body cap: /api/query etc. parse JSON bodies; reject oversized ones
 # before reading the socket.
 MAX_BODY = int(os.environ.get("AGEV_MAX_BODY", str(1 << 20)))  # 1 MiB
@@ -522,17 +531,26 @@ def capped_cypher(cypher):
 
 
 # --- read-only query mode (DAT-525) ------------------------------------------
-# Three layers keep /api/query from writing:
+# Four layers keep /api/query from writing:
 #   1. the connection itself: connect_db sets default_transaction_read_only=on,
-#      so every transaction on this session — including one an attacker
-#      starts after smuggling past the wrapper — is read-only at the server;
+#      so every transaction on this session is read-only at the server — the
+#      backstop that catches anything the layers below could miss;
 #   2. run_readonly_query wraps every submitted query in BEGIN READ ONLY ...
-#      ROLLBACK, so multi-statement strings run inside one read-only tx;
-#   3. _query_guard rejects the words that could otherwise escape that tx
-#      (COMMIT/ROLLBACK/ABORT/END end it; SET default_transaction_read_only
-#      or set_config would flip the session default for a later transaction;
-#      COPY ... TO PROGRAM/FILE and lo_import/lo_export are side effects a
-#      read-only transaction still permits).
+#      ROLLBACK;
+#   3. _query_guard scans the FINAL SQL that will be executed (after the
+#      cypher $$ wrapper is applied) with a PostgreSQL-faithful lexer
+#      (_scan_sql) and rejects transaction-control and server-side-effect
+#      words (COMMIT/ROLLBACK/ABORT/END end it; SET default_transaction_read_
+#      only or set_config would flip the session default; COPY ... TO
+#      PROGRAM/FILE and lo_import/lo_export are side effects a read-only
+#      transaction still permits), calls of those names via "quoted"
+#      identifiers, and any statement separator outside a literal or comment
+#      (psycopg2 speaks the simple protocol, so a submitted `;` would run a
+#      second statement — one request is one statement);
+#   4. leading keywords are allowlisted (SELECT/WITH/VALUES/TABLE/SHOW;
+#      EXPLAIN [ANALYZE] only over an allowlisted statement) — a viewer has
+#      no use for anything else, and DO/COPY/CREATE/INSERT/DROP/GRANT/...
+#      never reach a parse.
 FORBIDDEN_QWORDS = frozenset(
     {
         "COMMIT",
@@ -549,82 +567,190 @@ FORBIDDEN_QWORDS = frozenset(
 )
 
 
-def _sql_words(text):
-    """[(word, at_stmt_start)] for words outside string literals and comments.
+_READ_KEYWORDS = frozenset({"SELECT", "WITH", "VALUES", "TABLE", "SHOW"})
 
-    Skips '...' / "..." / `...` (doubled-quote escapes honoured),
-    $tag$...$tag$ dollar-quoted spans, -- line comments and /* */ block
-    comments, so the word COMMIT inside 'please commit' or /* commit */ is
-    never seen.  Block comments are scanned non-nested: a comment word can
-    only ever be *hidden* from the guard by comment nesting, which PostgreSQL
-    then refuses to execute anyway (it errors on the leftover comment close).
+
+_WORD_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
+_DOLLAR_RE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
+
+
+def _is_escape_string(text, i):
+    """True if the quote at i is part of E'...' / U&'...' / U&"..." syntax —
+    backslash escapes active.  PostgreSQL's longest-match rule: the E or U&
+    must stand alone, not continue a longer identifier (x_E'...' is an
+    identifier plus a PLAIN string)."""
+    if i == 0:
+        return False
+    prev = text[i - 1]
+    if prev in ("E", "e"):
+        before = i - 2
+        return before < 0 or not (text[before].isalnum() or text[before] in "_$")
+    if prev == "&" and i >= 2 and text[i - 2] in ("U", "u"):
+        before = i - 3
+        return before < 0 or not (text[before].isalnum() or text[before] in "_$")
+    return False
+
+
+def _scan_sql(text):
+    """PostgreSQL-faithful lexing for the read-only guard.
+
+    Returns (words, seps, quoted_calls, tail_dirty):
+      words        [(word, at_statement_start)] outside literals/comments
+      seps         positions of ';' outside literals/comments
+      quoted_calls names of "..." identifiers directly followed by '('
+      tail_dirty   a token occurs after the last ';'
+
+    Matches PostgreSQL on the forms the review missed: plain '...' strings
+    (backslash is an ordinary character, '' doubling), E'...' / U&'...' /
+    U&"..." (backslash escapes + doubling), "..." identifiers, $tag$ dollar
+    quotes (any tag), -- line comments, nested /* */ comments, and $ inside
+    unquoted identifiers (`a$$` is one identifier).
     """
-    out = []
+    words, seps, quoted_calls = [], [], []
     i, n = 0, len(text)
     stmt_start = True
+    depth = 0  # nested /* */ comment depth
+    ev_end = 0  # end position of the last real token
     while i < n:
         ch = text[i]
-        if ch in "'\"`":
+        if depth:
+            if text.startswith("/*", i):
+                depth += 1
+                i += 2
+            elif text.startswith("*/", i):
+                depth = max(0, depth - 1)
+                i += 2
+            else:
+                i += 1
+            continue
+        if ch == "/" and text.startswith("/*", i):
+            depth = 1
+            i += 2
+            continue
+        if ch == "-" and text.startswith("--", i):
+            nl = text.find("\n", i)
+            i = n if nl < 0 else nl + 1
+            continue
+        if ch in "'\"":
+            escapes = _is_escape_string(text, i)
             j = i + 1
             while j < n:
-                if text[j] == ch:
-                    if j + 1 < n and text[j + 1] == ch:  # doubled-quote escape
+                c = text[j]
+                if escapes and c == "\\":
+                    j += 2
+                    continue
+                if c == ch:
+                    if j + 1 < n and text[j + 1] == ch:
                         j += 2
                         continue
                     break
                 j += 1
-            i = j + 1
+            if ch == '"' and j < n:  # closed quoted identifier
+                k = j + 1
+                while k < n and text[k].isspace():
+                    k += 1
+                if k < n and text[k] == "(":
+                    quoted_calls.append(text[i + 1 : j])
+            i = j + 1 if j < n else n
+            ev_end = i
             stmt_start = False
             continue
-        m = re.match(r"\$[A-Za-z_][A-Za-z0-9_]*\$|\$\$", text[i:])
+        m = _DOLLAR_RE.match(text, i)
         if m:
             tag = m.group(0)
             end = text.find(tag, i + len(tag))
             i = n if end < 0 else end + len(tag)
+            ev_end = i
             stmt_start = False
             continue
-        if ch == "-" and text[i : i + 2] == "--":
-            nl = text.find("\n", i)
-            i = n if nl < 0 else nl + 1
-            continue
-        if ch == "/" and text[i : i + 2] == "/*":
-            close = text.find("*/", i + 2)
-            i = n if close < 0 else close + 2
-            continue
-        wm = re.match(r"[A-Za-z_][A-Za-z0-9_]*", text[i:])
+        wm = _WORD_RE.match(text, i)
         if wm:
-            out.append((wm.group(0), stmt_start))
+            words.append((wm.group(0), stmt_start))
             stmt_start = False
             i += len(wm.group(0))
+            ev_end = i
             continue
         if ch == ";":
+            seps.append(i)
             stmt_start = True
+            i += 1
+            continue
+        if not ch.isspace():
+            ev_end = i + 1
         i += 1
-    return out
+    tail_dirty = bool(seps) and ev_end > seps[-1]
+    return words, seps, quoted_calls, tail_dirty
 
 
-def _query_guard(text):
-    """Layer 3: reject transaction-control and server-side-effect words.
+def _query_guard(sql):
+    """Layers 3+4: checks on the FINAL SQL string that will be executed.
 
     END is only transaction control as a statement-initial word (SQL
     `COMMIT`'s synonym); as `end(n)` (AGE edge-endpoint function) or the tail
     of a CASE expression it is legitimate.
+
+    Rejects:
+    - multi-statement text: psycopg2 speaks the simple protocol, so a `;`
+      outside literals/comments would run a second statement; a separator is
+      allowed only at the very end (only whitespace/comments may follow it);
+    - transaction-control / side-effect words anywhere outside literals and
+      comments;
+    - forbidden names in "quoted" call position ("set_config"(...) bypasses
+      an unquoted word scan);
+    - leading keywords outside the read-shaped allowlist (EXPLAIN [ANALYZE]
+      must wrap an allowlisted statement).
     """
-    for word, stmt_start in _sql_words(text):
+    words, seps, quoted_calls, tail_dirty = _scan_sql(sql)
+    if seps and (len(seps) > 1 or tail_dirty):
+        raise ValueError("read-only mode: exactly one statement per request")
+    # word check
+    for word, stmt_start in words:
         w = word.upper()
         if w == "END" and not stmt_start:
             continue
         if w in FORBIDDEN_QWORDS:
             raise ValueError(f"read-only mode: {word} is not allowed in queries")
+    # quoted-call check
+    for name in quoted_calls:
+        if name.upper() in FORBIDDEN_QWORDS:
+            raise ValueError(f"read-only mode: quoted {name!r} is not allowed in queries")
+    if not words:
+        raise ValueError("read-only mode: no statement keyword found")
+    first = words[0][0].upper()
+    if first == "EXPLAIN":
+        rest = [w.upper() for w, _ in words[1:]]
+        if rest and rest[0] == "ANALYZE":
+            rest = rest[1:]
+        if not rest or rest[0] not in _READ_KEYWORDS:
+            raise ValueError("read-only mode: EXPLAIN needs an inner read-shaped statement")
+    elif first not in _READ_KEYWORDS:
+        raise ValueError(
+            "read-only mode: statements must start with "
+            + ", ".join(sorted(_READ_KEYWORDS))
+            + " (or EXPLAIN over them)"
+        )
+
+
+def _dollar_tag(text):
+    """A dollar-quote tag absent from the given text, for wrapping the cypher
+    body: `$` + 16 random hex chars + `$`.  A user-supplied `$$` cannot close
+    (or open) the wrapper, which was the B1 cypher-mode escape; fail closed
+    if a collision ever happens."""
+    for _ in range(5):
+        tag = "$_" + secrets.token_hex(8) + "$"
+        if tag not in text:
+            return tag
+    raise ValueError("cannot mint a safe dollar-quote tag for this query")
 
 
 def run_readonly_query(conn, sql):
-    """Layer 2: run one submitted query inside BEGIN READ ONLY ... ROLLBACK.
+    """Layer 2: run the (guard-checked, single-statement) SQL inside
+    BEGIN READ ONLY ... ROLLBACK.
 
-    A multi-statement string therefore executes entirely inside one read-only
-    transaction; with layer 1 (default_transaction_read_only=on) even a
-    statement that somehow ended the transaction could only start another
-    read-only one, so no write is possible.
+    With layer 3 enforcing one statement per request, the wrapped statement
+    cannot itself be transaction control, so the transaction ends only at the
+    ROLLBACK; layer 1 (default_transaction_read_only=on) remains the backstop
+    for anything the guard could miss.
     """
     cur = conn.cursor()
     cur.execute("BEGIN READ ONLY")
@@ -791,9 +917,12 @@ def _reap():
     Lazy reaper: runs under LOCK on every _authed() call, so expired login
     sessions are pruned and their DB connections explicitly closed at the
     next request.  SESSIONS records without last_used/auth_sid (i.e. the
-    bare-handler test fakes) are left alone.
+    bare-handler test fakes) are left alone.  (DAT-525 r2, note G: sessions
+    are collected under LOCK but closed only after it is released — sess.close
+    can block on network I/O and must not hold the global lock.)
     """
     now = _now()
+    doomed = []
     with LOCK:
         for sid, entry in list(AUTH_SESSIONS.items()):
             if now >= entry["expires"]:
@@ -802,12 +931,14 @@ def _reap():
             auth = getattr(sess, "auth_sid", None)
             if AUTH_ENABLED and auth and auth not in AUTH_SESSIONS:
                 SESSIONS.pop(sid, None)
-                sess.close()
+                doomed.append(sess)
                 continue
             lu = getattr(sess, "last_used", None)
             if lu is not None and now - lu > SESSION_TTL:
                 SESSIONS.pop(sid, None)
-                sess.close()
+                doomed.append(sess)
+    for sess in doomed:
+        sess.close()
 
 
 def _retry_operational(sess, fn):
@@ -861,6 +992,13 @@ class Handler(BaseHTTPRequestHandler):
                     f"{CSRF_COOKIE}={secrets.token_urlsafe(18)}; {self._cookie_attrs(httponly=False)}",
                 )
             ]
+        if not self._framing_ok():
+            # DAT-525 r2 (B3): the request body was declared but not consumed
+            # (or the framing is untrustworthy) — leftover bytes would be
+            # parsed as the next request on this keep-alive connection, so
+            # the connection must die with this response.
+            items = list(items) + [("Connection", "close")]
+            self.close_connection = True
         for k, v in items:
             self.send_header(k, v)
         self.end_headers()
@@ -892,9 +1030,29 @@ class Handler(BaseHTTPRequestHandler):
             return True
         return (self.headers.get("X-Forwarded-Proto") or "").strip().lower() == "https"
 
+    def _framing_ok(self):
+        """DAT-525 r2 (B3): False when the request framing was not consumed —
+        either the declared body was never read by the route (it would be
+        parsed as the NEXT request on this keep-alive connection) or the
+        Content-Length/Transfer-Encoding framing is untrustworthy.  Any
+        response on such a request must close the connection."""
+        if self.headers.get("Transfer-Encoding"):
+            return False
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return False
+        if n < 0:
+            return False
+        return not (n > 0 and not getattr(self, "_body_consumed", False))
+
     def _csrf_ok(self):
+        # compare_digest on encoded bytes: non-ASCII tokens would raise
+        # TypeError on str inputs (traceback + dropped connection on DELETE).
         tok = str(self.headers.get("X-CSRF-Token") or "")
-        return bool(tok) and secrets.compare_digest(tok, str(self._cookie(CSRF_COOKIE) or ""))
+        return bool(tok) and secrets.compare_digest(
+            tok.encode(), str(self._cookie(CSRF_COOKIE) or "").encode()
+        )
 
     def _auth_sid(self):
         return (self._authed() or (None,))[0]
@@ -907,11 +1065,17 @@ class Handler(BaseHTTPRequestHandler):
             if now - start >= RATE_WINDOW:
                 start, n = now, 0
             n += 1
-            RATE_BUCKETS[ip] = (start, n)
-            if len(RATE_BUCKETS) > 4096:
+            if len(RATE_BUCKETS) >= RATE_BUCKET_CAP and ip not in RATE_BUCKETS:
+                # hard cap (DAT-525 r2, note B): prune stale buckets, then
+                # evict the oldest-inserted until the map fits — a flood of
+                # distinct IPs in one window cannot grow the map
+                # beyond RATE_BUCKET_CAP entries.
                 cutoff = now - RATE_WINDOW
                 for k in [k for k, (s, _) in RATE_BUCKETS.items() if s < cutoff]:
                     RATE_BUCKETS.pop(k, None)
+                while len(RATE_BUCKETS) >= RATE_BUCKET_CAP:
+                    RATE_BUCKETS.pop(next(iter(RATE_BUCKETS)))
+            RATE_BUCKETS[ip] = (start, n)
             if n > RATE_LIMIT:
                 return False, int(start + RATE_WINDOW - now) + 1
             return True, 0
@@ -962,9 +1126,18 @@ class Handler(BaseHTTPRequestHandler):
         return sid, sess, True
 
     def _body(self):
-        n = int(self.headers.get("Content-Length") or 0)
+        raw_cl = self.headers.get("Content-Length")
+        n = 0
+        if raw_cl is not None:
+            try:
+                n = int(raw_cl)
+            except ValueError:
+                raise _BadLength() from None
+            if n < 0:
+                raise _BadLength()
         if n > MAX_BODY:
             raise _BodyTooLarge()
+        self._body_consumed = True  # framing intact even if JSON parsing fails
         if not n:
             return {}
         return json.loads(self.rfile.read(n).decode("utf-8", "replace"))
@@ -972,6 +1145,10 @@ class Handler(BaseHTTPRequestHandler):
     # ---------- routes ----------
     def do_GET(self):
         path = urlparse(self.path).path
+        if self.headers.get("Transfer-Encoding"):
+            # DAT-525 r2 (B3): BaseHTTPRequestHandler never de-chunks; a
+            # chunked body would desync the connection framing.
+            return self._send(400, {"error": "Transfer-Encoding requests are not supported"})
         if path == "/healthz":
             return self._send(200, {"ok": True})
         if path in ("/", "/index.html"):
@@ -1029,6 +1206,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urlparse(self.path).path
         try:
+            if self.headers.get("Transfer-Encoding"):
+                # DAT-525 r2 (B3): BaseHTTPRequestHandler never de-chunks; a
+                # chunked body would desync the connection framing.
+                return self._send(400, {"error": "Transfer-Encoding requests are not supported"})
             ok, retry = self._rate_check()
             if not ok:
                 return self._send(
@@ -1074,6 +1255,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"ok": True})
         except _BodyTooLarge:
             return self._send(413, {"error": f"request body exceeds {MAX_BODY} bytes"})
+        except _BadLength:
+            return self._send(400, {"error": "bad Content-Length header"})
         except psycopg2.Error as e:
             msg = str(e).strip().splitlines()[0] if str(e).strip() else "database error"
             return self._send(400, {"error": msg})
@@ -1284,6 +1467,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         path = urlparse(self.path).path
+        if self.headers.get("Transfer-Encoding"):
+            # DAT-525 r2 (B3): BaseHTTPRequestHandler never de-chunks; a
+            # chunked body would desync the connection framing.
+            return self._send(400, {"error": "Transfer-Encoding requests are not supported"})
         ok, retry = self._rate_check()
         if not ok:
             return self._send(
@@ -1358,7 +1545,6 @@ class Handler(BaseHTTPRequestHandler):
         graph = (body.get("graph") or (sess.cfg or {}).get("graph") or "").strip()
         if not text:
             raise ValueError("empty query")
-        _query_guard(text)  # DAT-525: transaction-control words rejected before any DB access
         if QUERY_ALLOWLIST_RE is not None and not QUERY_ALLOWLIST_RE.match(text):
             raise ValueError("query does not match the configured query allowlist")
         if graph and not IDENT.match(graph):
@@ -1375,7 +1561,9 @@ class Handler(BaseHTTPRequestHandler):
         else:
             names, cypher_text, row_limit = capped_cypher(text)
             cols = ", ".join(f"{n} agtype" for n in names)
-            sql = f"SELECT * FROM cypher('{graph}', $${cypher_text}$$) AS ({cols})"
+            tag = _dollar_tag(cypher_text)
+            sql = f"SELECT * FROM cypher('{graph}', {tag}{cypher_text}{tag}) AS ({cols})"
+        _query_guard(sql)  # DAT-525 r2: guard the FINAL SQL, after cypher wrapping
 
         def fn(conn):
             return run_readonly_query(conn, sql)

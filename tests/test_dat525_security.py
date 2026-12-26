@@ -15,31 +15,47 @@ Covers the request-hardening layer added on top of the DAT-622 auth gate:
     issued on the entry GETs and stays JS-readable (no HttpOnly).
   - Credential-leak audit: connect responses carry no password anywhere;
     request logging is suppressed entirely (Handler.log_message).
-  - Read-only query mode: _query_guard rejects transaction-control and
-    server-side-effect words (COMMIT/ROLLBACK/ABORT/END/SET_CONFIG/
-    DEFAULT_TRANSACTION_READ_ONLY/COPY/PROGRAM/LO_IMPORT/LO_EXPORT) while
-    allowing the words hidden in strings/comments/dollar-quotes and the
-    legitimate end() / CASE...END uses; run_readonly_query wraps every
-    submitted query in BEGIN READ ONLY ... ROLLBACK (so a submitted query
-    cannot end the transaction and write); the AGEV_QUERY_ALLOWLIST hook
-    rejects non-matching queries before any DB access.
+  - Read-only query mode: _query_guard runs on the FINAL SQL (after the
+    cypher $$ wrapper is applied) with a PostgreSQL-faithful lexer
+    (_scan_sql): one statement per request (a `;` outside literals/comments
+    would run a second statement under psycopg2's simple protocol; a
+    trailing separator followed only by whitespace/comments is fine),
+    transaction-control and side-effect words rejected wherever PostgreSQL
+    would treat them as code (E'...'/U&'...' backslash escapes, nested
+    /* */ comments, $ inside identifiers all lexed like PostgreSQL),
+    "quoted" function-call bypasses ("set_config"(...)) rejected, and
+    leading keywords allowlisted (SELECT/WITH/VALUES/TABLE/SHOW; EXPLAIN
+    [ANALYZE] over an allowlisted statement); the cypher body is wrapped in
+    a random dollar tag (_dollar_tag) a user-supplied $$ cannot close;
+    run_readonly_query wraps the single statement in BEGIN READ ONLY ...
+    ROLLBACK (so a submitted query cannot end the transaction and write);
+    the AGEV_QUERY_ALLOWLIST hook rejects non-matching queries before any
+    DB access.
   - Lazy session reaper: an expired login session prunes its linked DB
     session (explicit disconnect), idle DB sessions close past SESSION_TTL,
-    and untracked placeholders are left alone.
+    untracked placeholders are left alone, and close() runs outside LOCK.
+  - Request framing (DAT-525 r2): an unconsumed request body, a negative or
+    unparseable Content-Length, or a Transfer-Encoding request closes the
+    connection with the response (no request smuggling); verified over real
+    sockets against a real ThreadingHTTPServer.
+  - Rate buckets are hard-capped (map cannot grow without bound).
 
 Drives the real Handler via the bare-handler convention (object.__new__,
 stubbed headers/_send/_body) from test_dat622/test_dat623; stubs sit at
 the I/O edges (cursor/fetchall) so the real guard/wrapper/handler code
-runs.
+runs.  Framing tests bind a real server on an ephemeral port.
 """
 
 import contextlib
 import io
 import json
 import re
+import socket
 import ssl
 import sys
+import threading
 import unittest
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -452,9 +468,25 @@ class TestBodyCap(_GuardEnv):
 
 
 class TestQueryGuard(unittest.TestCase):
-    """_query_guard: transaction-control / side-effect words are rejected."""
+    """_query_guard runs on the FINAL SQL; one statement; word/quoted-call
+    checks; read-shaped leading-keyword allowlist."""
+
+    # the reviewer's confirmed B1 sql-mode payloads (guard must reject)
+    B1_ESTRING = (
+        "SELECT E'\\''; COMMIT; BEGIN READ WRITE; CREATE TABLE public.pwn (x int);"
+        " COMMIT; SELECT 1 --'"
+    )
+    B1_DOLLAR_IDENT = (
+        "SELECT 1 AS a$$; COMMIT; BEGIN READ WRITE; CREATE TABLE public.pwn (x int);"
+        " COMMIT; SELECT 1 --$$"
+    )
+    B1_NESTED_COMMENT = (
+        "/* /* */ ' */; COMMIT; BEGIN READ WRITE; CREATE TABLE public.pwn (x int);"
+        " COMMIT; SELECT 1 --'"
+    )
 
     REJECTED = [
+        # transaction control / side effects, plain and hidden
         "COMMIT",
         "commit",
         "  commit ;",
@@ -471,20 +503,56 @@ class TestQueryGuard(unittest.TestCase):
         "SELECT lo_import('/etc/passwd')",
         "SELECT lo_export(0, '/tmp/x')",
         "SELECT 1;\n-- comment\nCOMMIT",
+        # B1 reviewer payloads: the lexer must agree with PostgreSQL
+        B1_ESTRING,
+        B1_DOLLAR_IDENT,
+        B1_NESTED_COMMENT,
+        # one statement per request (simple protocol)
+        "SELECT 1; SELECT 2",
+        "SELECT 1; 2",
+        "SELECT 1;;",
+        "SELECT 1; /* c */ SELECT 2",
+        # quoted function-call bypasses
+        "SELECT \"set_config\"('default_transaction_read_only', 'off', false)",
+        "SELECT \"lo_export\"(0, '/tmp/x')",
+        "SELECT pg_catalog.\"lo_import\"('/etc/passwd')",
+        # leading-keyword allowlist: DO/DML/DDL never parse
+        "DO $$ BEGIN EXECUTE 'COPY (SELECT 1) TO PROGRAM ''id'''; END $$",
+        "DO $$ BEGIN EXECUTE 'COPY (SELECT 1) TO PROGRAM ''id'''; END $$; SELECT 1",
+        "INSERT INTO t VALUES (1)",
+        "CREATE TABLE t (x int)",
+        "DROP TABLE t",
+        "EXPLAIN DELETE FROM t",
+        "EXPLAIN",
     ]
 
     ALLOWED = [
+        "SELECT 1",
         "SELECT 'please commit later'",
         "SELECT 'it''s commit time'",
+        "SELECT E'it''s fine'",
+        "SELECT E'\\''",
+        "SELECT U&'d\\0064ta'",
         "-- commit\nSELECT 1",
         "/* commit */ SELECT 1",
+        "/* /* x */ */ SELECT 1",
         "SELECT $tag$ COMMIT inside $tag$",
         "SELECT $$ COMMIT $$",
         "SELECT CASE WHEN true THEN 1 END",
         "SELECT * FROM end(v)",
         "SELECT COMMITTEE",
-        "MATCH (n) RETURN n",
-        "SELECT 1",
+        "SELECT 1 AS a$$",
+        'SELECT 1 AS "copy"',
+        'SELECT 1 AS "Program"',
+        "SELECT 1;",
+        "SELECT 1; ",
+        "SELECT 1; -- done",
+        "EXPLAIN SELECT 1",
+        "EXPLAIN ANALYZE SELECT 1",
+        "TABLE t",
+        "SHOW all",
+        "VALUES (1)",
+        "WITH t AS (SELECT 1) SELECT * FROM t",
     ]
 
     def test_rejected_words(self):
@@ -658,6 +726,351 @@ class TestCredentialAudit(_GuardEnv):
         with contextlib.redirect_stderr(buf):
             h.log_message("GET /q password=sekret-pass-1")
         self.assertEqual(buf.getvalue(), "")
+
+
+class TestDollarTag(unittest.TestCase):
+    """_dollar_tag mints a wrapper tag a user-supplied $$ cannot close (B1a)."""
+
+    def test_tag_absent_from_text(self):
+        for text in (
+            "MATCH (n) RETURN n",
+            "RETURN 1 $$) AS (a agtype); COMMIT; BEGIN READ WRITE; CREATE TABLE pwn(x int)",
+            "$$ $$ $tag$ $_x$",
+        ):
+            tag = app._dollar_tag(text)
+            self.assertNotIn(tag, text)
+            self.assertTrue(tag.startswith("$_"))
+            self.assertTrue(tag.endswith("$"))
+            self.assertGreater(len(tag), 4)
+
+    def test_fail_closed_after_repeated_collision(self):
+        def always(text_or_nbytes=8):
+            return "deadbeef"
+
+        with mock.patch.object(app.secrets, "token_hex", always):
+            with self.assertRaises(ValueError):
+                app._dollar_tag("x $_deadbeef$ y")
+
+
+class TestCypherModeEndToEnd(_GuardEnv):
+    """Cypher mode through the real _query: random tag + final-SQL guard."""
+
+    def _drive(self, query, mode=None):
+        sess = self._seed_db_session(cfg={"graph": "g"})
+        cookie = self._seed_auth() + "; agev_sid=dbsid"
+        body = {"query": query}
+        if mode:
+            body["mode"] = mode
+        h = _handler("/api/query", cookie=cookie, body=body)
+        h.do_POST()
+        return h.sent[0], sess
+
+    def test_b1a_smuggling_payload_cannot_escape(self):
+        # the reviewer's cypher-mode payload: raw-text scanning let $$ close
+        # the wrapper; with the random tag the payload is inert, inside ONE
+        # dollar-quoted single statement
+        sent, sess = self._drive(
+            "RETURN 1 $$) AS (a agtype); COMMIT; BEGIN READ WRITE;"
+            " CREATE TABLE public.pwn (x int); COMMIT;"
+            " SELECT * FROM cypher('g', $$ RETURN 1 LIMIT 1"
+        )
+        self.assertEqual(sent["code"], 200)  # guard passed it (inert), FakeConn ran it
+        executed = sess.conn.executed
+        self.assertEqual(executed[0], "BEGIN READ ONLY")
+        self.assertEqual(executed[-1], "ROLLBACK")
+        sql = executed[1]
+        words, seps, quoted_calls, tail_dirty = app._scan_sql(sql)
+        self.assertEqual(seps, [])  # single statement
+        self.assertFalse(tail_dirty)
+        self.assertIn("$_", sql)  # random tag present
+        # PostgreSQL-equivalent scanning hides the payload inside the quote:
+        # no forbidden word is visible outside the dollar-quoted body
+        visible = " ".join(w for w, _ in words)
+        for bad_word in ("COMMIT", "BEGIN", "CREATE", "TABLE"):
+            self.assertNotIn(bad_word, visible)
+
+    def test_note_f_property_access_not_blocked(self):
+        # reviewer note F: `n.copy` / `:Program` false positives — cypher text
+        # is inside the dollar quote now, invisible to the SQL word scan
+        sent, sess = self._drive("MATCH (n) RETURN n.copy")
+        self.assertEqual(sent["code"], 200)
+        sent, sess = self._drive("MATCH (n:Program) RETURN n")
+        self.assertEqual(sent["code"], 200)
+
+    def test_sql_mode_match_rejected_by_allowlist(self):
+        sent, sess = self._drive("MATCH (n) RETURN n", mode="sql")
+        self.assertEqual(sent["code"], 400)
+        self.assertIn("read-only mode", sent["body"]["error"])
+        self.assertEqual(sess.conn.executed, [])  # never reached the DB
+
+
+class TestRateBucketCap(_GuardEnv):
+    """Reviewer note B: the bucket map is hard-capped."""
+
+    def test_map_never_exceeds_hard_cap(self):
+        for target, value in (("RATE_BUCKET_CAP", 4), ("RATE_LIMIT", 10**6)):
+            p = mock.patch.object(app, target, value)
+            p.start()
+            self.addCleanup(p.stop)
+        for i in range(10):
+            h = _handler("/api/disconnect", cookie=self._seed_auth(), ip=f"10.8.{i}.1")
+            h.do_POST()
+            self.assertEqual(h.sent[0]["code"], 200)
+        self.assertLessEqual(len(app.RATE_BUCKETS), 4)
+        # the newest IP survived eviction
+        self.assertIn("10.8.9.1", app.RATE_BUCKETS)
+
+    def test_same_ip_still_trips_the_limit_under_cap(self):
+        for target, value in (("RATE_BUCKET_CAP", 2), ("RATE_LIMIT", 2)):
+            p = mock.patch.object(app, target, value)
+            p.start()
+            self.addCleanup(p.stop)
+        cookie = self._seed_auth()
+        codes = []
+        for _ in range(4):
+            h = _handler("/api/disconnect", cookie=cookie, ip="10.8.9.9")
+            h.do_POST()
+            codes.append(h.sent[0]["code"])
+        self.assertEqual(codes, [200, 200, 429, 429])
+        self.assertLessEqual(len(app.RATE_BUCKETS), 2)
+
+
+class TestRequestFraming(unittest.TestCase):
+    """DAT-525 r2 (B3/B4) over REAL sockets: an unconsumed request body, a
+    negative/unparseable Content-Length, or Transfer-Encoding must close the
+    connection with the response — leftover bytes would otherwise be parsed
+    as the next request (request smuggling).  The bare-handler tests cannot
+    see any of this."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.clock = _Clock()
+        cls._patches = [
+            mock.patch.object(app, "AUTH_ENABLED", False),
+            mock.patch.object(app, "MAX_BODY", 64),
+            mock.patch.object(app, "_now", cls.clock),
+        ]
+        for p in cls._patches:
+            p.start()
+        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+        cls.httpd.daemon_threads = True
+        cls.port = cls.httpd.server_address[1]
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.thread.start()
+        app.AUTH_SESSIONS.clear()
+        app.SESSIONS.clear()
+        app.RATE_BUCKETS.clear()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        for p in reversed(cls._patches):
+            p.stop()
+        super().tearDownClass()
+
+    def _exchange(self, blob, wait=0.8):
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        s.sendall(blob)
+        s.settimeout(wait)
+        chunks = []
+        closed = False
+        while True:
+            try:
+                d = s.recv(65536)
+            except socket.timeout:
+                closed = False
+                break
+            except ConnectionResetError:
+                closed = True
+                break
+            if not d:
+                closed = True
+                break
+            chunks.append(d)
+        s.close()
+        return b"".join(chunks), closed
+
+    @staticmethod
+    def _headers(tok, extra=b""):
+        return f"Cookie: agev_csrf={tok}\r\n".encode() + f"X-CSRF-Token: {tok}\r\n".encode() + extra
+
+    def test_smuggled_inner_request_is_never_processed(self):
+        # outer request (no CSRF pair) whose body is a COMPLETE inner request
+        # with a matching pair — the reviewer's B3 attack.  Pre-fix the
+        # leftover body was parsed as the next request (two responses on one
+        # connection); post-fix the connection dies with the 403.
+        tok = "smug-tok-1"
+        inner = (
+            b"POST /api/graphs HTTP/1.1\r\nHost: h\r\n"
+            + self._headers(tok)
+            + b"Content-Length: 0\r\n\r\n"
+        )
+        outer = (
+            b"POST /api/query HTTP/1.1\r\nHost: h\r\nContent-Type: text/plain\r\n"
+            + b"Content-Length: "
+            + str(len(inner)).encode()
+            + b"\r\n\r\n"
+            + inner
+        )
+        data, closed = self._exchange(outer)
+        self.assertEqual(data.count(b"HTTP/1.1 "), 1, repr(data))
+        self.assertIn(b"403 Forbidden", data)
+        self.assertTrue(closed)
+
+    def test_route_that_never_reads_the_body_closes(self):
+        tok = "smug-tok-2"
+        req = (
+            b"POST /api/logout HTTP/1.1\r\nHost: h\r\n"
+            + self._headers(tok)
+            + b"Content-Type: application/json\r\nContent-Length: 5\r\n\r\n"
+            + b"x" * 5
+        )
+        data, closed = self._exchange(req)
+        self.assertIn(b"200 OK", data)
+        self.assertIn(b"Connection: close", data)
+        self.assertTrue(closed)
+
+    def test_get_with_declared_body_closes(self):
+        req = b"GET /api/config HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello"
+        data, closed = self._exchange(req)
+        self.assertIn(b"200 OK", data)
+        self.assertIn(b"Connection: close", data)
+        self.assertTrue(closed)
+
+    def test_transfer_encoding_rejected(self):
+        req = b"POST /api/query HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        data, closed = self._exchange(req)
+        self.assertIn(b"400 Bad Request", data)
+        self.assertIn(b"not supported", data)
+        self.assertTrue(closed)
+
+    def test_negative_content_length_rejected(self):
+        tok = "smug-tok-3"
+        req = (
+            b"POST /api/query HTTP/1.1\r\nHost: h\r\n"
+            b"Content-Type: application/json\r\n"
+            + self._headers(tok)
+            + b"Content-Length: -1\r\n\r\n"
+            + b"{}"
+        )
+        data, closed = self._exchange(req)
+        self.assertIn(b"400 Bad Request", data)
+        self.assertIn(b"bad Content-Length", data)
+        self.assertTrue(closed)
+
+    def test_unparseable_content_length_rejected(self):
+        tok = "smug-tok-4"
+        req = (
+            b"POST /api/query HTTP/1.1\r\nHost: h\r\n"
+            b"Content-Type: application/json\r\n"
+            + self._headers(tok)
+            + b"Content-Length: 12x\r\n\r\n"
+            + b"{}"
+        )
+        data, closed = self._exchange(req)
+        self.assertIn(b"400 Bad Request", data)
+        self.assertIn(b"bad Content-Length", data)
+        self.assertTrue(closed)
+        self.assertNotIn(b"Traceback", data)
+
+    def test_oversize_body_answered_413_and_closed(self):
+        tok = "smug-tok-5"
+        req = (
+            b"POST /api/query HTTP/1.1\r\nHost: h\r\n"
+            b"Content-Type: application/json\r\n"
+            + self._headers(tok)
+            + b"Content-Length: 100\r\n\r\n"
+            + b"x" * 100
+        )
+        data, closed = self._exchange(req)
+        self.assertIn(b"413 ", data)
+        self.assertTrue(closed)
+
+    def test_drained_request_keeps_alive(self):
+        # control: a normal request whose body IS consumed must keep the
+        # connection usable (the fix must not break HTTP keep-alive)
+        tok = "alive-tok"
+        r1 = (
+            b"POST /api/query HTTP/1.1\r\nHost: h\r\n"
+            b"Content-Type: application/json\r\n"
+            + self._headers(tok)
+            + b"Content-Length: 2\r\n\r\n{}"
+        )
+        r2 = b"GET /healthz HTTP/1.1\r\nHost: h\r\n\r\n"
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        s.sendall(r1 + r2)
+        s.settimeout(2.0)
+        chunks = []
+        while True:
+            try:
+                d = s.recv(65536)
+            except socket.timeout:
+                break
+            if not d:
+                break
+            chunks.append(d)
+        s.close()
+        data = b"".join(chunks)
+        self.assertEqual(data.count(b"HTTP/1.1 "), 2, repr(data))
+        head1 = data.split(b"\r\n\r\n")[0]
+        self.assertNotIn(b"Connection: close", head1)
+        self.assertIn(b"200 OK", data)
+
+
+class TestCsrfNonAscii(_GuardEnv):
+    """Reviewer note D: compare_digest must not traceback on non-ASCII tokens
+    (DELETE had no try/except — the connection dropped with a traceback)."""
+
+    def test_delete_with_non_ascii_token_answers_403(self):
+        cookie = self._seed_auth()
+        tok = "tok-no-ascii-ø"
+        h = _handler("/api/disconnect", cookie=cookie, token=tok)
+        h.do_POST()
+        self.assertEqual(h.sent[0]["code"], 403)
+        h2 = _handler("/api/disconnect", cookie=cookie, token=tok, command="DELETE")
+        h2.do_DELETE()
+        self.assertEqual(h2.sent[0]["code"], 403)
+
+
+class TestReapClosesOutsideLock(_GuardEnv):
+    """Reviewer note G: sessions close after LOCK is released."""
+
+    def test_close_runs_outside_the_global_lock(self):
+        self._seed_auth(ttl=app.SESSION_TTL * 2)
+        sess = self._seed_db_session()
+        held = []
+        with mock.patch.object(sess, "close", lambda: held.append(app.LOCK.locked())):
+            self.clock.advance(app.SESSION_TTL + 1)
+            h = _handler("/api/config", cookie="agev_auth=authsid", token=None, command="GET")
+            h.do_GET()
+        self.assertEqual(h.sent[0]["code"], 200)
+        self.assertEqual(held, [False])
+
+
+class TestBodyCapUnit(_GuardEnv):
+    """Reviewer B4 at unit level: _BadLength on negative/garbage lengths."""
+
+    def test_negative_length_raises_bad_length(self):
+        h = _handler("/api/query")
+        h.headers.length = -1
+        with self.assertRaises(app._BadLength):
+            h._body()
+
+    def test_garbage_length_raises_bad_length(self):
+        h = _handler("/api/query")
+        h.headers.length = "12x"
+        with self.assertRaises(app._BadLength):
+            h._body()
+
+    def test_zero_and_normal_lengths_still_parse(self):
+        h = _handler("/api/query")
+        h.headers.length = 0
+        self.assertEqual(h._body(), {})
+        h.rfile = io.BytesIO(b"{}")
+        h.headers.length = 2
+        self.assertEqual(h._body(), {})
 
 
 if __name__ == "__main__":

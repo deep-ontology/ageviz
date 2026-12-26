@@ -32,9 +32,12 @@ read.
   backoff (DAT-622), CSRF token required on every state-changing request.
 - **A2 — authenticated viewer user** (passed the gate, or the deployment runs
   open mode, in which case A1 and A2 are the same person). Stopped by:
-  read-only query mode (DAT-525: `BEGIN READ ONLY` wrapper + a lexical guard
-  on transaction-control words + `default_transaction_read_only=on` on the
-  connection), row caps (DAT-625), the credential audit (DAT-525: no
+  read-only query mode (DAT-525: `BEGIN READ ONLY` wrapper +
+  `default_transaction_read_only=on` on the connection + a PostgreSQL-faithful
+  guard on the final executed SQL — one statement per request, transaction-
+  control and side-effect words rejected wherever PostgreSQL would treat them
+  as code, "quoted" call bypasses rejected, read-shaped leading-keyword
+  allowlist), row caps (DAT-625), the credential audit (DAT-525: no
   credential ever returns in a response, is written to localStorage, or is
   logged).
 - **A2b — a webpage the authenticated user visits** (CSRF). Stopped by:
@@ -60,12 +63,18 @@ read.
   where you point it). An authenticated user can use AGEViz as a port-scanner
   / SSRF probe of networks the AGEViz pod can reach. Don't expose AGEViz to
   networks containing hosts your users must not probe.
-- The DB role in the shipped manifests is `postgres` (superuser): superusers
-  can `SET default_transaction_read_only = off` inside a read-only
-  transaction, but cannot turn that into a write: every write would still
-  need to execute in a transaction that AGEViz always starts READ ONLY, and
-  the lexical guard blocks COMMIT/ROLLBACK/END/ABORT in submitted text. The
-  honest mitigation is a dedicated non-superuser read role — see
+- The DB role in the shipped manifests is `postgres` (superuser). Read-only
+  mode is a write *guard*, not a superuser sandbox: SQL mode accepts only
+  SELECT/WITH/VALUES/TABLE/SHOW (or EXPLAIN over those), exactly one
+  statement per request, and a PostgreSQL-faithful scan of the executed SQL
+  rejects transaction control, `COPY`/`PROGRAM`, `lo_import`/`lo_export`,
+  `set_config` (plain or via "quoted" identifiers), and any statement shape
+  outside the allowlist. That is still not a full sandbox: the SELECT
+  surface itself carries functions with side effects or with privileged
+  reads that a word list cannot enumerate (`pg_read_file`, `pg_ls_dir`,
+  `pg_sleep`, advisory locks, ...), so a determined superuser is contained
+  by query-text inspection only up to those. The honest mitigation is a
+  dedicated non-superuser read role — see
   [Hardening checklist](#hardening-checklist).
 - `/api/login` CSRF is accepted: cross-site POSTs don't carry the Lax cookies
   in modern browsers, and a forged login adds only a *session* (no data
@@ -118,10 +127,10 @@ instead of `postgres`.
 | Control | Mechanism | Where |
 | --- | --- | --- |
 | CSRF token | double-submit `agev_csrf` cookie ↔ `X-CSRF-Token` header, compared with `secrets.compare_digest`, required on POST/DELETE after the auth gate; issued on entry GETs | `app.py` `_csrf_ok`, `_send` |
-| Per-IP rate limit | in-process fixed window (default 120/window, `AGEV_RATE_LIMIT`), POST/DELETE only, 429 + `Retry-After`, stale buckets pruned over 4096 entries | `app.py` `_rate_check` |
+| Per-IP rate limit | in-process fixed window (default 120/window, `AGEV_RATE_LIMIT`), POST/DELETE only, 429 + `Retry-After`, bucket map hard-capped at 4096 entries (stale prune, then oldest evicted) | `app.py` `_rate_check` |
 | Secure cookie over TLS | `Secure` added when the socket is ssl-wrapped or `X-Forwarded-Proto: https` (proxy terminates TLS — see docs/tls.md) | `app.py` `_cookie_attrs`, `_is_tls` |
-| Body cap | 1 MiB (`AGEV_MAX_BODY`), 413 before the body is read | `app.py` `_body`, `_BodyTooLarge` |
-| Read-only query mode | `SET default_transaction_read_only = on` at connect, every user query wrapped `BEGIN READ ONLY … ROLLBACK`, lexical guard on COMMIT/ROLLBACK/ABORT/END/`set_config`/`default_transaction_read_only`/COPY/PROGRAM/lo_import/lo_export, optional `AGEV_QUERY_ALLOWLIST` regex hook | `app.py` `run_readonly_query`, `_query_guard` |
+| Body cap & framing | 1 MiB (`AGEV_MAX_BODY`), 413 before the body is read; negative/unparseable `Content-Length` answered 400 with the connection closed; any response on a request whose declared body was not consumed — or that carries `Transfer-Encoding` — closes the connection (`Connection: close`), so leftover bytes can never be parsed as the next request | `app.py` `_body`, `_framing_ok`, `_BadLength` |
+| Read-only query mode | `SET default_transaction_read_only = on` at connect, every query wrapped `BEGIN READ ONLY … ROLLBACK`, guard on the FINAL executed SQL (one statement per request; COMMIT/ROLLBACK/ABORT/END/`set_config`/`default_transaction_read_only`/COPY/PROGRAM/lo_import/lo_export rejected wherever PostgreSQL treats them as code; "quoted" call bypasses rejected; SELECT/WITH/VALUES/TABLE/SHOW leading-keyword allowlist with `EXPLAIN [ANALYZE]` support), cypher body wrapped in a random dollar tag, optional `AGEV_QUERY_ALLOWLIST` regex hook | `app.py` `run_readonly_query`, `_scan_sql`, `_query_guard`, `_dollar_tag` |
 | Session/DB lifecycle | DB sessions carry their owning login session; a lazy reaper closes DB sessions whose login session expired or idle > `AGEV_SESSION_TTL`; logout/disconnect close explicitly | `app.py` `_reap`, `Session` |
 | One-click connect | server-side from the vault profile; the stored password never returns to the browser | `app.py` `_connection_sub`, `_connect_core` |
 | Credential audit | test-enforced: no `localStorage.setItem` beyond the colour palette, no password in list/connect responses, `VAULT_FIELDS` excludes password | `tests/test_dat525_security.py` |
