@@ -151,9 +151,9 @@
         <button id="btn-ai" class="muted" style="display:none" title="ask the configured AI model for a query suggestion (never auto-runs)">AI</button>
         <button id="btn-sqlmode" class="muted" title="toggle raw SQL mode (paste SELECT ... FROM cypher(...))">SQL mode: off</button>
       </div>
-      <textarea id="query" spellcheck="false">MATCH (a)-[e]->(b) RETURN a, e, b LIMIT 200</textarea>
+      <textarea id="query" data-testid="query-input" spellcheck="false">MATCH (a)-[e]->(b) RETURN a, e, b LIMIT 200</textarea>
       <div class="row">
-        <button class="primary" id="btn-run" style="flex:1">Run (Ctrl+Enter)</button>
+        <button class="primary" id="btn-run" data-testid="run-button" style="flex:1">Run (Ctrl+Enter)</button>
         <button id="btn-clear">Clear</button>
       </div>
       <div class="muted" style="font-size:11.5px">Plain Cypher — the RETURN projection is auto-wrapped for AGE. Use SQL mode for anything exotic.</div>
@@ -179,9 +179,9 @@
         <button id="btn-colours" style="display:none" title="ask the configured vision model for better per-label colours">Improve colours</button>
         <span class="muted" id="hint">connect, then run a query</span>
       </div>
-      <div id="cy"></div>
-      <div id="tablewrap"><table><thead><tr id="thead"></tr></thead><tbody id="tbody"></tbody></table></div>
-      <div id="status"><span id="s-conn">not connected</span><span id="s-rows"></span><span id="s-time"></span><span class="err" id="s-err"></span></div>
+      <div id="cy" data-testid="graph-canvas"></div>
+      <div id="tablewrap"><table><thead><tr id="thead"></tr></thead><tbody id="tbody" data-testid="results-table-body"></tbody></table></div>
+      <div id="status"><span id="s-conn">not connected</span><span id="s-rows" data-testid="row-count"></span><span id="s-time"></span><span class="err" id="s-err"></span></div>
       <div id="graph-banner" style="display:none"></div>
     </section>
   </main>
@@ -758,7 +758,6 @@
     banner.style.display = msgs.length ? "block" : "none";
     state.nodes = g.nodes; state.edges = g.edges;
     state.lastRows = rows; state.lastColumns = columns || [];
-    updateLegend(g.nodes);
     state.allNodes = g.nodes; state.allEdges = g.edges;
     state.highlight = null; state.pathFrom = null;  // fresh query resets the view
     buildLegend(g.nodes, g.edges);
