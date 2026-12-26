@@ -122,23 +122,33 @@ read.
   closed single-quoted / `E''` literal are scanned too (panel r4 S1). This
   closes a LATENT gap, not an open bypass: AGE 1.6.0 itself rejects any
   non-dollar-quoted cypher body with "a dollar-quoted string constant is
-  expected" — live-verified for attack AND benign payloads
-  (`scratch/dat525_r5_before.log`) — so single-quoted bodies never executed on
-  this engine; the guard no longer depends on that engine behaviour (defense
-  in depth). Benign trade-off: with `cypher()` present, a string literal that
-  merely names a forbidden function is refused even as data. Cypher DML words
-  are deliberately NOT in this subset — they remain the rollback-contained
-  residual below.
+  expected" — live-verified for attack AND benign payloads (before/after
+  transcripts on DAT-525) — so single-quoted bodies never executed on this
+  engine. The quote-body scan is best-effort hardening on top, NOT a complete
+  replacement for the engine behaviour: it reads raw literal text, so `E''`
+  escape sequences can still obfuscate a name (`E'RETURN pg_reload\x5fconf()'`,
+  `\n` word splits, names split across concatenated literals). The exact fix
+  is to decode `E''` escapes before scanning (or refuse `E''` literals when
+  `cypher()` is called); until then the engine's dollar-quote requirement is
+  the effective containment for non-dollar bodies, and DAT-727 is the durable
+  one. Benign trade-offs: with `cypher()` present, a string literal that
+  merely names a forbidden function is refused even as data — including a
+  GRAPH named after a denied function (the cypher-mode wrapper puts the graph
+  name in a single-quoted literal, so a graph called `crosstab` is refused).
+  Cypher DML words are deliberately NOT in this subset — they remain the
+  rollback-contained residual below.
 - SQL-in-literal execution beyond `*_to_xml`: `ts_stat`/`ts_rewrite` and
-  tablefunc's `crosstab`/`crosstab_hash`/`connectby` also execute SQL supplied
+  tablefunc's `crosstab`/`crosstab2`/`crosstab3`/`crosstab4`/`crosstab_hash`/
+  `connectby` also execute SQL supplied
   as a literal and are denied (r4 — `ts_stat($$SELECT … pg_reload_conf() …$$)`
   ran live before the fix). The side-effect denylist is still NOT exhaustive;
   the durable containment is a dedicated non-superuser read role (DAT-727;
   see [Hardening checklist](#hardening-checklist)).
 - Server file-read / directory-listing functions are denied (r5):
-  `pg_read_file`, `pg_read_binary_file`, `pg_ls_dir`, `pg_stat_file` and the
+  `pg_read_file`, `pg_read_binary_file`, `pg_ls_dir`, `pg_stat_file`, the
   `pg_ls_logdir`/`pg_ls_waldir`/`pg_ls_tmpdir`/`pg_ls_archive_statusdir`
-  variants. These are superuser-only confidentiality reads a read-only
+  variants and the PG16+ `pg_ls_replslotdir`/`pg_ls_logicalsnapdir`/
+  `pg_ls_logicalmapdir` listings. These are superuser-only confidentiality reads a read-only
   transaction permits — live @3300eb7, `SELECT pg_read_file('/etc/hostname')`
   returned the container hostname and `pg_ls_dir('.')` listed PGDATA through
   the guard (panel r4 S1 named `pg_read_file`; the family was added with it).

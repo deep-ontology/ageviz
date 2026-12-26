@@ -665,6 +665,14 @@ FORBIDDEN_QWORDS = frozenset(
         "PG_LS_WALDIR",
         "PG_LS_TMPDIR",
         "PG_LS_ARCHIVE_STATUSDIR",
+        # cursor r5 note 3: same-family variants (PG16+ directory listings;
+        # tablefunc crosstab2/3/4 also take SQL text when installed).
+        "PG_LS_REPLSLOTDIR",
+        "PG_LS_LOGICALSNAPDIR",
+        "PG_LS_LOGICALMAPDIR",
+        "CROSSTAB2",
+        "CROSSTAB3",
+        "CROSSTAB4",
         # DAT-525 r4 (cursor r3 note 2): more non-transactional side effects
         # a read-only txn permits and ROLLBACK does not undo.  This list is
         # NOT exhaustive — the durable fix is a non-superuser read role

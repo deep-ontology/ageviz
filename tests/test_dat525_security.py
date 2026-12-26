@@ -1644,6 +1644,12 @@ class TestR5QuoteBodies(unittest.TestCase):
             "pg_ls_waldir()",
             "pg_ls_tmpdir()",
             "pg_ls_archive_statusdir()",
+            "pg_ls_replslotdir()",
+            "pg_ls_logicalsnapdir()",
+            "pg_ls_logicalmapdir()",
+            "crosstab2('SELECT 1')",
+            "crosstab3('SELECT 1')",
+            "crosstab4('SELECT 1')",
         ):
             with self.assertRaises(ValueError, msg=fn):
                 app._query_guard("SELECT " + fn)
