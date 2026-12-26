@@ -76,8 +76,20 @@ class TestAgeIntegration(unittest.TestCase):
         )
         with open(os.path.join(os.path.dirname(__file__), "..", "scripts", "seed_graph.sql")) as f:
             seed = f.read()
-        assert "'demo'" in seed, "seed_graph.sql graph token drifted"
-        cur.execute(seed.replace("'demo'", f"'{GRAPH}'"))
+        # Scope the graph-name rewrite to the create_graph()/cypher() call sites
+        # and pin the exact token count, so a future unrelated 'demo' literal in
+        # the seed cannot be silently retargeted (DAT-529 r4, panel S4).
+        import re as _re
+        token = "'demo'"
+        expected = 2  # create_graph('demo') + cypher('demo', ...) — see seed_graph.sql
+        assert seed.count(token) == expected, (
+            f"seed_graph.sql 'demo' token count drifted: {seed.count(token)} != {expected}"
+        )
+        scoped = _re.sub(r"(create_graph\(|cypher\()'demo'",
+                         lambda m: m.group(1) + f"'{GRAPH}'", seed)
+        assert scoped.count(f"'{GRAPH}'") == expected, "scoped rewrite missed a graph token"
+        assert token not in scoped, "a non-graph 'demo' literal was left behind"
+        cur.execute(scoped)
         cls.server_version = {}
         try:
             cur.execute("SELECT extversion FROM pg_extension WHERE extname='age'")
