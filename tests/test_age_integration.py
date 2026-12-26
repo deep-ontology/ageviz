@@ -12,6 +12,7 @@ skipped, so a dead service container fails the job there.
 """
 
 import os
+import re
 import unittest
 
 import psycopg2
@@ -79,13 +80,12 @@ class TestAgeIntegration(unittest.TestCase):
         # Scope the graph-name rewrite to the create_graph()/cypher() call sites
         # and pin the exact token count, so a future unrelated 'demo' literal in
         # the seed cannot be silently retargeted (DAT-529 r4, panel S4).
-        import re as _re
         token = "'demo'"
         expected = 2  # create_graph('demo') + cypher('demo', ...) — see seed_graph.sql
         assert seed.count(token) == expected, (
             f"seed_graph.sql 'demo' token count drifted: {seed.count(token)} != {expected}"
         )
-        scoped = _re.sub(r"(create_graph\(|cypher\()'demo'",
+        scoped = re.sub(r"(create_graph\(|cypher\()'demo'",
                          lambda m: m.group(1) + f"'{GRAPH}'", seed)
         assert scoped.count(f"'{GRAPH}'") == expected, "scoped rewrite missed a graph token"
         assert token not in scoped, "a non-graph 'demo' literal was left behind"
