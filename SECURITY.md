@@ -75,13 +75,42 @@ read.
   leading-keyword allowlist), and the common non-transactional side effects a
   read-only txn would otherwise permit and ROLLBACK would not undo:
   `nextval`/`setval`, `pg_terminate_backend`/`pg_cancel_backend`,
-  `dblink`/`dblink_exec`, the advisory-lock family, `pg_reload_conf`,
-  `pg_rotate_logfile`, `pg_sleep`, NOTIFY/LISTEN. That is still not a full
+  `dblink`/`dblink_exec`/`dblink_connect`/`dblink_send_query`/`dblink_cancel`,
+  the advisory-lock family INCLUDING the `pg_try_advisory_*` variants,
+  `pg_reload_conf`, `pg_rotate_logfile`, `pg_sleep`/`pg_sleep_for`/
+  `pg_sleep_until`, `pg_notify`, NOTIFY/LISTEN, and the `*_to_xml` family
+  (`query_to_xml`, `table_to_xml`, `database_to_xml`, `cursor_to_xml`,
+  `schema_to_xml` and their `*_xmlschema`/`*_and_xmlschema` variants), which
+  executes SQL supplied as a literal and could hide any denied call from the
+  word scan. That is still not a full
   sandbox: privileged READ functions (`pg_read_file`, `pg_ls_dir`,
   `pg_stat_file`, ...) are not enumerated by the word list, so a determined
   superuser is contained by query-text inspection only up to those. The honest
   mitigation is a dedicated non-superuser read role — see
   [Hardening checklist](#hardening-checklist).
+- DAT-525 r3 fail-closed lexer rules (each was a LIVE-confirmed committed-write
+  escape on real AGE 1.6.0 before the fix): `--` comments end at `\r` as well
+  as `\n`; `U&'…'`/`U&"…"` Unicode-escape literals are rejected outright
+  (UESCAPE can set any escape character, so no faithful generic lexer exists);
+  non-ASCII characters outside literals/comments are rejected (PostgreSQL
+  identifiers and dollar tags may contain them — `é$$` is one identifier,
+  `$é$` a valid tag — and the ASCII-only scanner cannot lex them faithfully);
+  a plain string with an ODD backslash run before its closing quote is
+  rejected (adjacent string constants across a newline concatenate and E''
+  escape mode propagates, making the boundary ambiguous); comments between a
+  quoted identifier and `(` still make it a call (`"lo_export"/**/(…)`);
+  the EXPLAIN option-list scan skips comments, so a comment cannot hide the
+  closing paren. Benign trade-offs: Unicode-escape literals and non-ASCII
+  identifiers are refused even when harmless; non-ASCII INSIDE string
+  literals is unaffected.
+- Cypher bodies get their own side-effect function scan (`_cypher_func_guard`):
+  a cypher `RETURN` can call SQL functions — `RETURN pg_catalog.pg_reload_conf()`
+  executed live before the fix — and the body sits inside the dollar-quoted
+  literal where the SQL word scan cannot see it. The function-shaped subset of
+  the denylist above is matched anywhere in the raw cypher text (fail-closed:
+  a name inside a cypher string literal is also rejected). Cypher DML words
+  are deliberately NOT in this subset — they remain the rollback-contained
+  residual below.
 - Cypher-mode DML on existing labels (`SET` / `DELETE` / `DETACH DELETE`) is
   not rejected by the SQL guard: the cypher body sits inside a dollar-quoted
   literal, which a SQL lexer cannot parse as cypher. AGE executes those writes
@@ -145,7 +174,7 @@ instead of `postgres`.
 | CSRF token | double-submit `agev_csrf` cookie ↔ `X-CSRF-Token` header, compared with `secrets.compare_digest`, required on POST/DELETE after the auth gate; issued on entry GETs | `app.py` `_csrf_ok`, `_send` |
 | Per-IP rate limit | in-process fixed window (default 120/window, `AGEV_RATE_LIMIT`), POST/DELETE only, 429 + `Retry-After`, bucket map hard-capped at 4096 entries (stale prune, then oldest evicted) | `app.py` `_rate_check` |
 | Secure cookie over TLS | `Secure` added when the socket is ssl-wrapped or `X-Forwarded-Proto: https` (proxy terminates TLS — see docs/tls.md) | `app.py` `_cookie_attrs`, `_is_tls` |
-| Body cap & framing | 1 MiB (`AGEV_MAX_BODY`), 413 before the body is read; negative/unparseable `Content-Length` answered 400 with the connection closed; any response on a request whose declared body was not consumed — or that carries `Transfer-Encoding` — closes the connection (`Connection: close`), so leftover bytes can never be parsed as the next request | `app.py` `_body`, `_framing_ok`, `_BadLength` |
+| Body cap & framing | 1 MiB (`AGEV_MAX_BODY`), 413 before the body is read; `Content-Length` must be a single header of digits only (duplicate headers, `+5`, `1_0` answered 400); negative/unparseable values answered 400 with the connection closed; the consumed-body flag resets on EVERY request of a keep-alive connection (`handle_one_request`), and any response on a request whose declared body was not consumed — or that carries `Transfer-Encoding` — closes the connection (`Connection: close`), so leftover bytes can never be parsed as the next request | `app.py` `_body`, `_strict_cl`, `_framing_ok`, `handle_one_request`, `_BadLength` |
 | Read-only query mode | `SET default_transaction_read_only = on` at connect, every query wrapped `BEGIN READ ONLY … ROLLBACK`, guard on the FINAL executed SQL (one statement per request; COMMIT/ROLLBACK/ABORT/END/`set_config`/`default_transaction_read_only`/COPY/PROGRAM/lo_import/lo_export/lo_create/lo_unlink, the DML verbs INSERT/UPDATE/DELETE/MERGE/TRUNCATE anywhere outside literals, and non-transactional side effects nextval/setval/pg_terminate_backend/pg_cancel_backend/dblink/dblink_exec/advisory-lock family/pg_reload_conf/pg_rotate_logfile/pg_sleep/NOTIFY/LISTEN rejected wherever PostgreSQL treats them as code; "quoted" call bypasses rejected; SELECT/WITH/VALUES/TABLE/SHOW leading-keyword allowlist with `EXPLAIN [ANALYZE | (option list)]` support), cypher body wrapped in a random dollar tag, optional `AGEV_QUERY_ALLOWLIST` regex hook | `app.py` `run_readonly_query`, `_scan_sql`, `_query_guard`, `_explain_inner`, `_dollar_tag` |
 | Session/DB lifecycle | DB sessions carry their owning login session; a lazy reaper closes DB sessions whose login session expired or idle > `AGEV_SESSION_TTL`; logout/disconnect close explicitly | `app.py` `_reap`, `Session` |
 | One-click connect | server-side from the vault profile; the stored password never returns to the browser | `app.py` `_connection_sub`, `_connect_core` |

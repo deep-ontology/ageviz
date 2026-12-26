@@ -59,6 +59,27 @@ class _BadLength(Exception):
     with the connection closed (framing untrustworthy)."""
 
 
+def _strict_cl(headers):
+    """Content-Length, strictly (DAT-525 r3): exactly ONE header, digits
+    only.  Bare int() also accepts '+5', '1_0' and '0x2'-adjacent forms and
+    silently takes the first of duplicate headers — both desync a proxy's
+    framing from ours.  Returns None when untrustworthy, 0 when absent.
+    Falls back to .get() for the bare-handler test stub (no get_all)."""
+    get_all = getattr(headers, "get_all", None)
+    vals = get_all("Content-Length") if get_all is not None else None
+    if vals is None:
+        raw = headers.get("Content-Length")
+        if raw is None:
+            return 0
+        vals = [raw]
+    if len(vals) != 1:
+        return None
+    raw = str(vals[0]).strip()
+    if not re.fullmatch(r"[0-9]+", raw):
+        return None
+    return int(raw)
+
+
 # --- request hardening (DAT-525) ---------------------------------------------
 # CSRF: double-submit token. The cookie is issued on the entry GETs (/, /login),
 # read by the frontend (not HttpOnly) and echoed in the X-CSRF-Token header of
@@ -593,6 +614,32 @@ FORBIDDEN_QWORDS = frozenset(
         "PG_ADVISORY_UNLOCK_ALL",
         "PG_ADVISORY_XACT_LOCK",
         "PG_ADVISORY_XACT_LOCK_SHARED",
+        # DAT-525 r3: the try- variants were missing from the family
+        "PG_TRY_ADVISORY_LOCK",
+        "PG_TRY_ADVISORY_LOCK_SHARED",
+        "PG_TRY_ADVISORY_XACT_LOCK",
+        "PG_TRY_ADVISORY_XACT_LOCK_SHARED",
+        "PG_SLEEP_FOR",
+        "PG_SLEEP_UNTIL",  # DoS variants of pg_sleep
+        "PG_NOTIFY",  # function form of NOTIFY
+        "DBLINK_CONNECT",
+        "DBLINK_SEND_QUERY",
+        "DBLINK_CANCEL",  # out-of-DB connection/query control
+        # *_to_xml family executes SQL supplied as a literal, hiding any
+        # denied call from the word scan (DAT-525 r3)
+        "QUERY_TO_XML",
+        "QUERY_TO_XMLSCHEMA",
+        "QUERY_TO_XML_AND_XMLSCHEMA",
+        "DATABASE_TO_XML",
+        "DATABASE_TO_XMLSCHEMA",
+        "DATABASE_TO_XML_AND_XMLSCHEMA",
+        "TABLE_TO_XML",
+        "TABLE_TO_XMLSCHEMA",
+        "TABLE_TO_XML_AND_XMLSCHEMA",
+        "CURSOR_TO_XML",
+        "CURSOR_TO_XMLSCHEMA",
+        "SCHEMA_TO_XML",
+        "SCHEMA_TO_XML_AND_XMLSCHEMA",
         # async notify / listen (session state, not a read)
         "NOTIFY",
         "LISTEN",
@@ -606,6 +653,43 @@ _READ_KEYWORDS = frozenset({"SELECT", "WITH", "VALUES", "TABLE", "SHOW"})
 
 _WORD_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
 _DOLLAR_RE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
+
+# DAT-525 r3 (note 2, LIVE-confirmed): a cypher RETURN can call side-effect
+# SQL functions — pg_catalog.pg_reload_conf() executed on the real AGE
+# container.  The cypher body sits inside the dollar-quote literal where
+# the SQL word scan cannot see it, so the raw cypher text gets its own
+# scan over the FUNCTION-shaped subset of the denylist.  Statement words
+# (incl. cypher DML CREATE/SET/DELETE/MERGE) are excluded: they remain the
+# documented rollback-contained residual, not this guard's business.
+_CYPHER_STMT_WORDS = frozenset(
+    {
+        "COMMIT",
+        "ROLLBACK",
+        "ABORT",
+        "END",
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "MERGE",
+        "TRUNCATE",
+        "COPY",
+        "PROGRAM",
+        "NOTIFY",
+        "LISTEN",
+        "UNLISTEN",
+        "DEFAULT_TRANSACTION_READ_ONLY",
+    }
+)
+FORBIDDEN_CYPHER_FUNCS = FORBIDDEN_QWORDS - _CYPHER_STMT_WORDS
+
+
+def _cypher_func_guard(text):
+    """Reject side-effect SQL function names anywhere in the cypher body
+    (schema-qualified calls included: the function name is its own word).
+    Fail-closed: a name inside a cypher string literal is also rejected."""
+    for m in _WORD_RE.finditer(text):
+        if m.group(0).upper() in FORBIDDEN_CYPHER_FUNCS:
+            raise ValueError(f"read-only mode: {m.group(0)} is not allowed in cypher queries")
 
 
 def _is_escape_string(text, i):
@@ -625,6 +709,36 @@ def _is_escape_string(text, i):
     return False
 
 
+def _skip_ws_comments(text, i):
+    """Advance past whitespace, nested /* */ comments and -- line comments
+    (which end at \\r or \\n).  Used by the quoted-call check and the
+    EXPLAIN option-list scan (DAT-525 r3)."""
+    n = len(text)
+    while i < n:
+        if text[i].isspace():
+            i += 1
+        elif text.startswith("/*", i):
+            depth = 1
+            i += 2
+            while i < n and depth:
+                if text.startswith("/*", i):
+                    depth += 1
+                    i += 2
+                elif text.startswith("*/", i):
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+        elif text.startswith("--", i):
+            e1 = text.find("\n", i)
+            e2 = text.find("\r", i)
+            ends = [x for x in (e1, e2) if x >= 0]
+            i = n if not ends else min(ends) + 1
+        else:
+            break
+    return i
+
+
 def _scan_sql(text):
     """PostgreSQL-faithful lexing for the read-only guard.
 
@@ -634,11 +748,16 @@ def _scan_sql(text):
       quoted_calls names of "..." identifiers directly followed by '('
       tail_dirty   a token occurs after the last ';'
 
-    Matches PostgreSQL on the forms the review missed: plain '...' strings
-    (backslash is an ordinary character, '' doubling), E'...' / U&'...' /
-    U&"..." (backslash escapes + doubling), "..." identifiers, $tag$ dollar
-    quotes (any tag), -- line comments, nested /* */ comments, and $ inside
-    unquoted identifiers (`a$$` is one identifier).
+    Matches PostgreSQL on the forms the reviews missed: plain '...' strings
+    (backslash is an ordinary character, '' doubling, but an ODD backslash
+    run before the closing quote fails closed — E'' concatenation across a
+    newline makes it ambiguous), E'...' (backslash escapes + doubling),
+    "..." identifiers, $tag$ dollar quotes (any ASCII tag), -- line comments
+    (ending at \\r OR \\n), nested /* */ comments, and $ inside unquoted
+    identifiers (`a$$` is one identifier).  Fails closed on forms the
+    ASCII-only regexes cannot lex faithfully: U&'...' / U&"..." literals
+    (UESCAPE can set any escape character) and non-ASCII characters outside
+    literals/comments (é$$ is one identifier, $é$ a valid tag in PostgreSQL).
     """
     words, seps, quoted_calls = [], [], []
     i, n = 0, len(text)
@@ -662,10 +781,24 @@ def _scan_sql(text):
             i += 2
             continue
         if ch == "-" and text.startswith("--", i):
-            nl = text.find("\n", i)
-            i = n if nl < 0 else nl + 1
+            # PostgreSQL ends a -- comment at \r OR \n (DAT-525 r3 B1a:
+            # looking only for \n swallowed a CR-terminated tail whole).
+            e1 = text.find("\n", i)
+            e2 = text.find("\r", i)
+            ends = [x for x in (e1, e2) if x >= 0]
+            i = n if not ends else min(ends) + 1
             continue
         if ch in "'\"":
+            # DAT-525 r3 (B1b/B2b): U&'...' / U&"..." Unicode-escape literals
+            # obey UESCAPE, not backslash — the scanner cannot be faithful
+            # to every UESCAPE choice, so fail closed and reject the form.
+            if (
+                i >= 2
+                and text[i - 1] == "&"
+                and text[i - 2] in "Uu"
+                and (i == 2 or not (text[i - 3].isalnum() or text[i - 3] in "_$"))
+            ):
+                raise ValueError("read-only mode: U& unicode-escape literals are not allowed")
             escapes = _is_escape_string(text, i)
             j = i + 1
             while j < n:
@@ -677,12 +810,34 @@ def _scan_sql(text):
                     if j + 1 < n and text[j + 1] == ch:
                         j += 2
                         continue
+                    if not escapes:
+                        # DAT-525 r3 (B1e): adjacent string constants across
+                        # a newline concatenate and E'' escape mode
+                        # propagates, so an ODD backslash run before the
+                        # closing quote is ambiguous (plain vs escape
+                        # reading disagree on where the string ends).
+                        # Fail closed; an even run closes under both.
+                        k, nb = j - 1, 0
+                        while k > i and text[k] == "\\":
+                            nb += 1
+                            k -= 1
+                        if nb % 2:
+                            raise ValueError(
+                                "read-only mode: ambiguous backslash escape before quote"
+                            )
                     break
                 j += 1
             if ch == '"' and j < n:  # closed quoted identifier
                 k = j + 1
-                while k < n and text[k].isspace():
-                    k += 1
+                # DAT-525 r3 (B2a): comments between the identifier and the
+                # '(' also make it a call ("lo_export"/**/(...)).
+                while k < n:
+                    if text[k].isspace():
+                        k += 1
+                    elif text.startswith("/*", k) or text.startswith("--", k):
+                        k = _skip_ws_comments(text, k)
+                    else:
+                        break
                 if k < n and text[k] == "(":
                     quoted_calls.append(text[i + 1 : j])
             i = j + 1 if j < n else n
@@ -710,6 +865,14 @@ def _scan_sql(text):
             i += 1
             continue
         if not ch.isspace():
+            # DAT-525 r3 (B1c/B1d): PostgreSQL identifiers and dollar tags
+            # may contain non-ASCII letters (é$$ is one identifier, $é$ a
+            # valid tag); the ASCII-only regexes above cannot lex them
+            # faithfully, so fail closed outside literals/comments.
+            if ord(ch) > 127:
+                raise ValueError(
+                    "read-only mode: non-ASCII characters outside literals are not allowed"
+                )
             ev_end = i + 1
         i += 1
     tail_dirty = bool(seps) and ev_end > seps[-1]
@@ -730,11 +893,15 @@ def _explain_inner(sql):
     if not m:
         return sql
     i, n = m.end(), len(sql)
-    while i < n and sql[i].isspace():
-        i += 1
+    i = _skip_ws_comments(sql, i)
     if i < n and sql[i] == "(":
         depth = 0
         while i < n:
+            # DAT-525 r3: a comment inside the option list must not hide
+            # the closing paren (EXPLAIN (ANALYZE /*) SELECT */) CREATE …).
+            if sql.startswith("/*", i) or sql.startswith("--", i):
+                i = _skip_ws_comments(sql, i)
+                continue
             c = sql[i]
             if c == "(":
                 depth += 1
@@ -744,14 +911,12 @@ def _explain_inner(sql):
                     i += 1
                     break
             i += 1
-        while i < n and sql[i].isspace():
-            i += 1
+        i = _skip_ws_comments(sql, i)
     else:
         m2 = re.match(r"ANALYZE\b", sql[i:], re.IGNORECASE)
         if m2:
             i += m2.end()
-            while i < n and sql[i].isspace():
-                i += 1
+            i = _skip_ws_comments(sql, i)
     return sql[i:]
 
 
@@ -1109,13 +1274,19 @@ class Handler(BaseHTTPRequestHandler):
         response on such a request must close the connection."""
         if self.headers.get("Transfer-Encoding"):
             return False
-        try:
-            n = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
-            return False
-        if n < 0:
+        n = _strict_cl(self.headers)
+        if n is None or n < 0:
             return False
         return not (n > 0 and not getattr(self, "_body_consumed", False))
+
+    def handle_one_request(self):
+        # DAT-525 r3 (cursor r2 blocker 2, LIVE-confirmed): ONE Handler
+        # instance serves every request on a keep-alive connection, so the
+        # consumed-body flag must reset per request — otherwise a single
+        # consumed body legitimises every later UNREAD body and smuggling
+        # returns on the second request.
+        self._body_consumed = False
+        super().handle_one_request()
 
     def _csrf_ok(self):
         # compare_digest on encoded bytes: non-ASCII tokens would raise
@@ -1197,15 +1368,9 @@ class Handler(BaseHTTPRequestHandler):
         return sid, sess, True
 
     def _body(self):
-        raw_cl = self.headers.get("Content-Length")
-        n = 0
-        if raw_cl is not None:
-            try:
-                n = int(raw_cl)
-            except ValueError:
-                raise _BadLength() from None
-            if n < 0:
-                raise _BadLength()
+        n = _strict_cl(self.headers)
+        if n is None:
+            raise _BadLength()
         if n > MAX_BODY:
             raise _BodyTooLarge()
         self._body_consumed = True  # framing intact even if JSON parsing fails
@@ -1631,6 +1796,7 @@ class Handler(BaseHTTPRequestHandler):
             row_limit = caps.sql_row_cap(sql)
         else:
             names, cypher_text, row_limit = capped_cypher(text)
+            _cypher_func_guard(cypher_text)  # DAT-525 r3: side-effect funcs in RETURN
             cols = ", ".join(f"{n} agtype" for n in names)
             tag = _dollar_tag(cypher_text)
             sql = f"SELECT * FROM cypher('{graph}', {tag}{cypher_text}{tag}) AS ({cols})"

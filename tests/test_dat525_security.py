@@ -21,8 +21,10 @@ Covers the request-hardening layer added on top of the DAT-622 auth gate:
     would run a second statement under psycopg2's simple protocol; a
     trailing separator followed only by whitespace/comments is fine),
     transaction-control and side-effect words rejected wherever PostgreSQL
-    would treat them as code (E'...'/U&'...' backslash escapes, nested
-    /* */ comments, $ inside identifiers all lexed like PostgreSQL),
+    would treat them as code (E'...' backslash escapes, nested
+    /* */ comments, $ inside identifiers all lexed like PostgreSQL;
+    U& literals, non-ASCII outside literals and odd-backslash-before-quote
+    strings fail closed in r3),
     "quoted" function-call bypasses ("set_config"(...)) rejected, and
     leading keywords allowlisted (SELECT/WITH/VALUES/TABLE/SHOW; EXPLAIN
     [ANALYZE] over an allowlisted statement); the cypher body is wrapped in
@@ -54,6 +56,7 @@ import socket
 import ssl
 import sys
 import threading
+import time
 import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -516,6 +519,11 @@ class TestQueryGuard(unittest.TestCase):
         "SELECT \"set_config\"('default_transaction_read_only', 'off', false)",
         "SELECT \"lo_export\"(0, '/tmp/x')",
         "SELECT pg_catalog.\"lo_import\"('/etc/passwd')",
+        # DAT-525 r3: U& literals fail closed (UESCAPE can set any escape
+        # char; the lexer cannot be faithful to every form).  Moved here
+        # from ALLOWED — see the comment there.
+        "SELECT U&'d\\0064ta'",
+        "SELECT U&\"\006co_export\"(1,'/tmp/x')",
         # leading-keyword allowlist: DO/DML/DDL never parse
         "DO $$ BEGIN EXECUTE 'COPY (SELECT 1) TO PROGRAM ''id'''; END $$",
         "DO $$ BEGIN EXECUTE 'COPY (SELECT 1) TO PROGRAM ''id'''; END $$; SELECT 1",
@@ -532,7 +540,10 @@ class TestQueryGuard(unittest.TestCase):
         "SELECT 'it''s commit time'",
         "SELECT E'it''s fine'",
         "SELECT E'\\''",
-        "SELECT U&'d\\0064ta'",
+        # DAT-525 r3: U&'d\0064ta' was ALLOWED in r2, but UESCAPE can set any
+        # escape character, so the lexer cannot be faithful to every U& form.
+        # r3 fail-closes ALL U& literals (moved to REJECTED below); benign
+        # Unicode-escape strings are the accepted usability trade-off.
         "-- commit\nSELECT 1",
         "/* commit */ SELECT 1",
         "/* /* x */ */ SELECT 1",
@@ -1151,6 +1162,254 @@ class TestReadOnlySideEffects(unittest.TestCase):
         app._query_guard("SELECT 1")
         app._query_guard("SELECT 'DELETE' AS word")  # literal, not code
         app._query_guard('SELECT x AS "update" FROM t')  # quoted identifier
+
+
+class TestR3LexerBypasses(unittest.TestCase):
+    """DAT-525 r3 (cursor r2 blockers, LIVE-confirmed on real AGE 1.6.0):
+    five lexer mismatches that let `; COMMIT; BEGIN READ WRITE; CREATE …`
+    run as code, two quoted-call bypasses, denylist gaps and the EXPLAIN
+    comment trick.  Each payload below created public.pwn on the live
+    container before the fix (see scratch/dat525_r2_live_falsify.log)."""
+
+    T = "; COMMIT; BEGIN READ WRITE; CREATE TABLE public.pwn(x int); COMMIT; SELECT 1 --"
+
+    def _rejects(self, sql):
+        with self.assertRaises(ValueError, msg=repr(sql[:80])):
+            app._query_guard(sql)
+
+    def test_b1a_cr_ends_line_comment(self):
+        # PostgreSQL ends -- comments at \r OR \n; the scanner looked only
+        # for \n, swallowing the tail whole.
+        self._rejects("SELECT 1 --\r" + self.T)
+
+    def test_b1b_uescape_plain_backslash(self):
+        # U&'...' with UESCAPE '!': backslash is NOT an escape there.
+        self._rejects("SELECT U&'\\' UESCAPE '!'" + self.T)
+
+    def test_b1b_u_escape_string_rejected(self):
+        self._rejects("SELECT U&'\\0061'")
+
+    def test_b1c_nonascii_identifier(self):
+        # é$$ is ONE identifier in PostgreSQL; the ASCII-only word regex
+        # let the scanner open a dollar quote on the $$.
+        self._rejects("SELECT 1 AS \u00e9$$" + self.T)
+
+    def test_b1d_nonascii_dollar_tag(self):
+        self._rejects("SELECT $\u00e9$ ' $\u00e9$" + self.T)
+
+    def test_b1e_e_string_concat_across_newline(self):
+        # Adjacent string constants separated by a newline concatenate, and
+        # E'' escape mode propagates: PG reads E'a'<LF>'\' || ' as ONE
+        # escape string, the scanner read three plain segments.
+        self._rejects("SELECT E'a'\n'\\' || '" + self.T)
+
+    def test_b1e_odd_backslash_plain_string_rejected(self):
+        self._rejects("SELECT '\\' || 'x'")
+
+    def test_b2a_comment_before_call_paren(self):
+        self._rejects("SELECT \"lo_export\"/**/(1,'/tmp/x')")
+
+    def test_b2b_unicode_escaped_quoted_call(self):
+        self._rejects("SELECT U&\"\\006co_export\"(1,'/tmp/x')")
+
+    def test_denylist_gaps_closed(self):
+        for sql in (
+            "SELECT pg_try_advisory_lock(1)",
+            "SELECT pg_try_advisory_lock_shared(1)",
+            "SELECT pg_try_advisory_xact_lock(1)",
+            "SELECT pg_try_advisory_xact_lock_shared(1)",
+            "SELECT pg_sleep_for('1s')",
+            "SELECT pg_sleep_until('2026-01-01 00:00:00')",
+            "SELECT pg_notify('chan', 'x')",
+            "SELECT dblink_connect('host=x')",
+            "SELECT dblink_send_query('c', 'SELECT 1')",
+            "SELECT query_to_xml('SELECT 1', true, true, '')",
+            "SELECT query_to_xmlschema('SELECT 1', true, true, '')",
+            "SELECT table_to_xml('t', true, true, '')",
+            "SELECT database_to_xml(true, true, '')",
+            "SELECT cursor_to_xml('c', 1, true, true, '')",
+            "SELECT schema_to_xml('s', true, true, '')",
+        ):
+            self._rejects(sql)
+
+    def test_explain_option_comment_trick(self):
+        # the comment hid the option list's closing paren, leaving a
+        # read-shaped first inner word in front of CREATE TABLE AS.
+        self._rejects("EXPLAIN (ANALYZE /*) SELECT */) CREATE TABLE x AS SELECT 1")
+
+    def test_benign_controls_still_pass(self):
+        app._query_guard("SELECT 1")
+        app._query_guard("SELECT 'caf\u00e9' AS label")  # non-ASCII INSIDE literal
+        app._query_guard("SELECT 'a\\\\' AS s")  # even backslash run: unambiguous
+        app._query_guard("SELECT E'a\\nb'")  # explicit E'' still fine
+        app._query_guard("SELECT 1 -- comment\r\n")  # CRLF comment, nothing after
+        app._query_guard("SELECT upper('x')")
+        app._query_guard('SELECT "upper"/**/(x)')  # benign quoted call + comment
+        app._query_guard("EXPLAIN (ANALYZE, VERBOSE) SELECT 1")
+
+
+class TestCypherFuncGuard(unittest.TestCase):
+    """DAT-525 r3 note 2 (LIVE-confirmed): a cypher RETURN can call
+    side-effect SQL functions (pg_catalog.pg_reload_conf() executed on the
+    real container).  The cypher body sits inside the dollar-quote literal
+    where the SQL word scan cannot see it, so it gets its own function
+    denylist scan.  Cypher DML (CREATE/SET/DELETE) stays the documented
+    rollback-contained residual and must NOT be blocked here."""
+
+    def test_side_effect_functions_rejected(self):
+        for text in (
+            "RETURN pg_catalog.pg_reload_conf()",
+            "RETURN pg_reload_conf()",
+            "RETURN pg_sleep(10)",
+            "RETURN pg_try_advisory_lock(1)",
+            "RETURN set_config('search_path', 'x', false)",
+            "RETURN lo_export(1, '/tmp/x')",
+            "RETURN nextval('s')",
+            "RETURN dblink_connect('host=x')",
+            "RETURN pg_notify('c', 'x')",
+            "RETURN query_to_xml('SELECT 1', true, true, '')",
+        ):
+            with self.assertRaises(ValueError, msg=text):
+                app._cypher_func_guard(text)
+
+    def test_benign_cypher_unaffected(self):
+        app._cypher_func_guard("MATCH (n) RETURN count(n)")
+        app._cypher_func_guard("MATCH (n) RETURN n.name, pg_typeof(n.x)")
+        app._cypher_func_guard("CREATE (n:Probe {x: 1}) RETURN n")  # residual, rollback-contained
+        app._cypher_func_guard("MATCH (n) SET n.x = 1 RETURN n")
+        app._cypher_func_guard("MATCH (n) DELETE n")
+
+
+class TestR3FramingReusedConn(unittest.TestCase):
+    """DAT-525 r3 (cursor r2 blocker 2, LIVE-confirmed: 3 responses on one
+    socket): _body_consumed persisted across requests on a keep-alive
+    connection, so after ONE consumed body every later unread body passed
+    _framing_ok() and smuggling returned.  The flag must reset per request.
+    Also: duplicate Content-Length headers and lenient int() forms (+5,
+    1_0) must be rejected."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.clock = _Clock()
+        cls._patches = [
+            mock.patch.object(app, "AUTH_ENABLED", False),
+            mock.patch.object(app, "MAX_BODY", 4096),
+            mock.patch.object(app, "_now", cls.clock),
+        ]
+        for p in cls._patches:
+            p.start()
+        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+        cls.httpd.daemon_threads = True
+        cls.port = cls.httpd.server_address[1]
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.thread.start()
+        app.AUTH_SESSIONS.clear()
+        app.SESSIONS.clear()
+        app.RATE_BUCKETS.clear()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        for p in reversed(cls._patches):
+            p.stop()
+        super().tearDownClass()
+
+    def _send_recv(self, blobs, wait=1.0):
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        for b in blobs:
+            s.sendall(b)
+            time.sleep(0.15)
+        s.settimeout(wait)
+        chunks = []
+        closed = False
+        while True:
+            try:
+                d = s.recv(65536)
+            except socket.timeout:
+                break
+            except ConnectionResetError:
+                closed = True
+                break
+            if not d:
+                closed = True
+                break
+            chunks.append(d)
+        s.close()
+        return b"".join(chunks), closed
+
+    def test_consumed_then_unread_body_closes(self):
+        tok = "r3-tok"
+        hdr = (f"Cookie: agev_csrf={tok}\r\nX-CSRF-Token: {tok}\r\n").encode()
+        # request 1: body IS consumed (query route reads it before the
+        # session check) -> 401 not connected, keep-alive legitimately kept.
+        r1 = (
+            b"POST /api/query HTTP/1.1\r\nHost: h\r\nContent-Type: application/json\r\n"
+            + hdr
+            + b"Content-Length: 2\r\n\r\n{}"
+        )
+        # request 2: logout NEVER reads its body; the body is a complete
+        # inner request.  Pre-fix the stale flag kept the connection open
+        # and the inner request was processed (3 responses).
+        inner = (
+            b"POST /api/query HTTP/1.1\r\nHost: h\r\nContent-Type: application/json\r\n"
+            + hdr
+            + b"Content-Length: 2\r\n\r\n{}"
+        )
+        r2 = (
+            b"POST /api/logout HTTP/1.1\r\nHost: h\r\n"
+            + hdr
+            + b"Content-Length: "
+            + str(len(inner)).encode()
+            + b"\r\n\r\n"
+            + inner
+        )
+        data, closed = self._send_recv([r1, r2])
+        self.assertEqual(data.count(b"HTTP/1.1 "), 2, repr(data[:400]))
+        self.assertIn(b"Connection: close", data)
+        self.assertTrue(closed)
+
+    def test_consumed_then_benign_keepalive_still_works(self):
+        tok = "r3-tok2"
+        hdr = (f"Cookie: agev_csrf={tok}\r\nX-CSRF-Token: {tok}\r\n").encode()
+        r1 = (
+            b"POST /api/query HTTP/1.1\r\nHost: h\r\nContent-Type: application/json\r\n"
+            + hdr
+            + b"Content-Length: 2\r\n\r\n{}"
+        )
+        r2 = b"GET /healthz HTTP/1.1\r\nHost: h\r\n\r\n"
+        data, closed = self._send_recv([r1, r2])
+        self.assertEqual(data.count(b"HTTP/1.1 "), 2, repr(data[:400]))
+        self.assertIn(b"200 OK", data)
+        self.assertNotIn(b"Connection: close", data)
+
+    def test_duplicate_content_length_rejected(self):
+        tok = "r3-tok3"
+        req = (
+            b"POST /api/query HTTP/1.1\r\nHost: h\r\nContent-Type: application/json\r\n"
+            + f"Cookie: agev_csrf={tok}\r\nX-CSRF-Token: {tok}\r\n".encode()
+            + b"Content-Length: 2\r\nContent-Length: 5\r\n\r\n{}xxx"
+        )
+        data, closed = self._send_recv([req])
+        self.assertIn(b"400 Bad Request", data)
+        self.assertIn(b"bad Content-Length", data)
+        self.assertTrue(closed)
+
+    def test_lenient_int_content_length_rejected(self):
+        tok = "r3-tok4"
+        for cl in (b"+2", b"1_0", b"0x2"):
+            req = (
+                b"POST /api/query HTTP/1.1\r\nHost: h\r\nContent-Type: application/json\r\n"
+                + f"Cookie: agev_csrf={tok}\r\nX-CSRF-Token: {tok}\r\n".encode()
+                + b"Content-Length: "
+                + cl
+                + b"\r\n\r\n{}"
+            )
+            data, closed = self._send_recv([req])
+            self.assertIn(b"400 Bad Request", data, repr(cl))
+            self.assertIn(b"bad Content-Length", data, repr(cl))
+            self.assertTrue(closed, repr(cl))
 
 
 if __name__ == "__main__":
