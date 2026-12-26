@@ -76,6 +76,16 @@ read.
   by query-text inspection only up to those. The honest mitigation is a
   dedicated non-superuser read role — see
   [Hardening checklist](#hardening-checklist).
+- Cypher-mode DML on existing labels (`SET` / `DELETE` / `DETACH DELETE`) is
+  not rejected by the SQL guard: the cypher body sits inside a dollar-quoted
+  literal, which a SQL lexer cannot parse as cypher. AGE executes those writes
+  through a path that does not honour PostgreSQL's read-only executor check,
+  so they run inside the wrapper's `BEGIN READ ONLY` transaction and are undone
+  by its `ROLLBACK` — verified live (DAT-525 r2 red-team): vertex count and
+  properties unchanged after such probes, while `CREATE`/`MERGE` are rejected
+  because AGE's label creation is DDL. The response reports success although
+  nothing persists; containment is the rollback, not the read-only flag. A
+  cypher-aware write-clause filter is future work.
 - `/api/login` CSRF is accepted: cross-site POSTs don't carry the Lax cookies
   in modern browsers, and a forged login adds only a *session* (no data
   change) — plus per-username backoff throttles the abuse.
