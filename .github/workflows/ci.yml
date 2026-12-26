@@ -18,15 +18,132 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
+    services:
+      age:
+        # DAT-529 item 1: real AGE service for the integration module.
+        image: apache/age:release_PG17_1.6.0
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install psycopg2-binary==2.9.9 argon2-cffi==25.1.0 bcrypt==5.1.0 cryptography==51.0.1 coverage==7.18.0
+      - name: unit tests under coverage (gate 85% @precision 2 — measured 86.57% 2026-12-26, MATRIX.md)
+        run: |
+          coverage run --include="app.py,caps.py" -m unittest discover -s tests
+          coverage report --precision=2 --fail-under=85
+      - name: AGE integration vs service container (must NOT skip in CI)
+        env:
+          AGEV_TEST_AGE: "1"
+        run: |
+          set -eo pipefail
+          python -m unittest tests.test_age_integration -v 2>&1 | tee /tmp/age_int.log
+          grep -Eq "^Ran [1-9][0-9]* tests?" /tmp/age_int.log   # non-zero test count ran
+          ! grep -Eq '\bskipped(=| |$)' /tmp/age_int.log   # skip here = dead AGE service, fail the job
+      - name: html build is reproducible
+        run: |
+          python build_html.py
+          git diff --exit-code index.html
+
+  matrix:
+    # DAT-529 item 3: PG 17/18/19 x AGE 1.5/1.6 (the ticket's scope). Within
+    # that scope only PG17 x AGE 1.6.0 has a RELEASED apache/age image; every
+    # other in-scope cell has no image to run. Older PG lines (11-16) do have
+    # released images but are outside the ticket scope — inventory: MATRIX.md.
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pg: "17"
+            age: "1.6"
+            image: apache/age:release_PG17_1.6.0
+    services:
+      age:
+        image: ${{ matrix.image }}
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - run: pip install psycopg2-binary==2.9.9 argon2-cffi==25.1.0 bcrypt==5.1.0 cryptography==51.0.1
-      - name: unit tests
-        run: python -m unittest discover -s tests -v
-      - name: html build is reproducible
+      - name: integration vs matrix cell (must NOT skip)
+        env:
+          AGEV_TEST_AGE: "1"
         run: |
-          python build_html.py
-          git diff --exit-code index.html
+          set -eo pipefail
+          python -m unittest tests.test_age_integration -v 2>&1 | tee /tmp/age_int.log
+          grep -Eq "^Ran [1-9][0-9]* tests?" /tmp/age_int.log
+          ! grep -Eq '\bskipped(=| |$)' /tmp/age_int.log
+      - name: record cell versions (pg=${{ matrix.pg }} / age=${{ matrix.age }})
+        run: |
+          python - <<'PY'
+          import app
+          conn = app.connect_db({"host": "127.0.0.1", "port": 5432, "database": "postgres",
+                                  "user": "postgres", "password": "postgres"})
+          cur = conn.cursor()
+          cur.execute("SELECT extversion FROM pg_extension WHERE extname='age'")
+          age = cur.fetchone()[0]
+          cur.execute("SELECT version()")
+          print("cell reports:", cur.fetchone()[0], "/ AGE", age)
+          PY
+
+  smoke:
+    # DAT-529 item 2: Playwright browser smoke. Playwright is a CI-only dev
+    # dependency — installed here, never in runtime requirements.
+    runs-on: ubuntu-latest
+    services:
+      age:
+        image: apache/age:release_PG17_1.6.0
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v5
+      - name: seed AGE service (post-checkout — services start before workspace files exist)
+        run: |
+          docker exec -i ${{ job.services.age.id }} psql -U postgres -v ON_ERROR_STOP=1 < scripts/seed_graph.sql
+          # PIN COUPLING (panel S3): grep -qx 4 below pins scripts/seed_graph.sql's 4 demo vertices; any seed_graph.sql edit must update this pin.
+          docker exec -i ${{ job.services.age.id }} psql -U postgres -tAc \
+            "LOAD 'age'; SET search_path = ag_catalog, public; SELECT * FROM cypher('demo', \$\$ MATCH (n) RETURN count(n) \$\$) AS (n agtype)" | grep -qx 4
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install psycopg2-binary==2.9.9 argon2-cffi==25.1.0 bcrypt==5.1.0 cryptography==51.0.1 playwright==1.66.1
+      - run: playwright install --with-deps chromium
+      - name: start AGEViz against the seeded AGE service
+        run: |
+          AGEV_AUTH_ENABLED=0 AGEV_HOST=127.0.0.1 AGEV_PORT=5432 AGEV_DB=postgres \
+          AGEV_USER=postgres AGEV_PASSWORD=postgres AGEV_GRAPH=demo PORT=8901 \
+            python app.py > /tmp/ageviz-smoke-app.log 2>&1 &
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:8901/healthz && break; sleep 1; done
+          curl -sf http://127.0.0.1:8901/healthz || exit 1   # dead app fails the step, not green
+      - name: browser smoke (auto-connect → run → canvas → table)
+        run: python tests/smoke/test_smoke.py -v
+      - name: app log on failure
+        if: failure()
+        run: cat /tmp/ageviz-smoke-app.log
