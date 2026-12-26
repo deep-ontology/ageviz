@@ -1073,5 +1073,85 @@ class TestBodyCapUnit(_GuardEnv):
         self.assertEqual(h._body(), {})
 
 
+class TestReadOnlySideEffects(unittest.TestCase):
+    """DAT-525 r2 panel S2/S3/S5: non-transactional side effects, data-modifying
+    CTEs, and the EXPLAIN option-list regression. Unit-level pins on _query_guard;
+    the live red-team re-run pins the same shapes end-to-end against real AGE."""
+
+    def _rejects(self, sql):
+        with self.assertRaises(ValueError):
+            app._query_guard(sql)
+
+    # S2 — side effects a read-only txn permits and ROLLBACK does not undo
+    def test_sequence_side_effects_rejected(self):
+        self._rejects("SELECT nextval('s')")
+        self._rejects("SELECT setval('s', 1)")
+
+    def test_backend_kill_rejected(self):
+        self._rejects("SELECT pg_terminate_backend(pg_backend_pid())")
+        self._rejects("SELECT pg_cancel_backend(pg_backend_pid())")
+
+    def test_dblink_rejected(self):
+        self._rejects("SELECT * FROM dblink('host=x', 'SELECT 1') AS t(a int)")
+        self._rejects("SELECT dblink_exec('host=x', 'CREATE TABLE z(i int)')")
+
+    def test_server_side_effects_rejected(self):
+        for sql in (
+            "SELECT pg_reload_conf()",
+            "SELECT pg_rotate_logfile()",
+            "SELECT pg_sleep(10)",
+            "SELECT lo_create(1)",
+            "SELECT lo_unlink(1)",
+            "NOTIFY chan, 'payload'",
+            "LISTEN chan",
+        ):
+            self._rejects(sql)
+
+    def test_advisory_lock_family_rejected(self):
+        for fn in (
+            "pg_advisory_lock",
+            "pg_advisory_lock_shared",
+            "pg_advisory_unlock",
+            "pg_advisory_unlock_all",
+            "pg_advisory_xact_lock",
+        ):
+            self._rejects(f"SELECT {fn}(1)")
+
+    def test_quoted_call_bypass_rejected(self):
+        self._rejects("SELECT \"nextval\"('s')")
+        self._rejects('SELECT "pg_terminate_backend"(1)')
+
+    # S3 — data-modifying CTEs must not slip past the WITH allowlist
+    def test_data_modifying_ctes_rejected(self):
+        self._rejects("WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d")
+        self._rejects("WITH u AS (UPDATE t SET x=1 RETURNING *) SELECT * FROM u")
+        self._rejects("WITH i AS (INSERT INTO t VALUES (1) RETURNING *) SELECT * FROM i")
+
+    def test_benign_with_cte_still_allowed(self):
+        app._query_guard("WITH x AS (SELECT 1 AS a) SELECT * FROM x")
+        app._query_guard("WITH a AS (SELECT 1 AS n), b AS (SELECT n+1 AS m FROM a) SELECT * FROM b")
+
+    # S5 — EXPLAIN option list must not fail-close a benign read
+    def test_explain_option_forms_allowed(self):
+        app._query_guard("EXPLAIN SELECT 1")
+        app._query_guard("EXPLAIN ANALYZE SELECT 1")
+        app._query_guard("EXPLAIN (ANALYZE, VERBOSE) SELECT 1")
+        app._query_guard("EXPLAIN (VERBOSE) SELECT 1")
+        app._query_guard("EXPLAIN (FORMAT JSON) SELECT 1")
+        app._query_guard(
+            "EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT) WITH x AS (SELECT 1) SELECT * FROM x"
+        )
+
+    def test_explain_over_non_read_rejected(self):
+        self._rejects("EXPLAIN DELETE FROM t")
+        self._rejects("EXPLAIN (ANALYZE) DELETE FROM t")
+        self._rejects("EXPLAIN (ANALYZE, VERBOSE) INSERT INTO t VALUES (1)")
+
+    def test_benign_reads_unaffected(self):
+        app._query_guard("SELECT 1")
+        app._query_guard("SELECT 'DELETE' AS word")  # literal, not code
+        app._query_guard('SELECT x AS "update" FROM t')  # quoted identifier
+
+
 if __name__ == "__main__":
     unittest.main()

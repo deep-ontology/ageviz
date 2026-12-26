@@ -65,16 +65,22 @@ read.
   networks containing hosts your users must not probe.
 - The DB role in the shipped manifests is `postgres` (superuser). Read-only
   mode is a write *guard*, not a superuser sandbox: SQL mode accepts only
-  SELECT/WITH/VALUES/TABLE/SHOW (or EXPLAIN over those), exactly one
-  statement per request, and a PostgreSQL-faithful scan of the executed SQL
-  rejects transaction control, `COPY`/`PROGRAM`, `lo_import`/`lo_export`,
-  `set_config` (plain or via "quoted" identifiers), and any statement shape
-  outside the allowlist. That is still not a full sandbox: the SELECT
-  surface itself carries functions with side effects or with privileged
-  reads that a word list cannot enumerate (`pg_read_file`, `pg_ls_dir`,
-  `pg_sleep`, advisory locks, ...), so a determined superuser is contained
-  by query-text inspection only up to those. The honest mitigation is a
-  dedicated non-superuser read role — see
+  SELECT/WITH/VALUES/TABLE/SHOW (or EXPLAIN — including a parenthesized option
+  list such as `(ANALYZE, VERBOSE)` — over those), exactly one statement per
+  request, and a PostgreSQL-faithful scan of the executed SQL rejects
+  transaction control, `COPY`/`PROGRAM`, `lo_import`/`lo_export`/`lo_create`/
+  `lo_unlink`, `set_config` (plain or via "quoted" identifiers), the
+  data-modifying verbs INSERT/UPDATE/DELETE/MERGE/TRUNCATE anywhere outside
+  literals/comments (so a WITH-led data-modifying CTE cannot slip past the
+  leading-keyword allowlist), and the common non-transactional side effects a
+  read-only txn would otherwise permit and ROLLBACK would not undo:
+  `nextval`/`setval`, `pg_terminate_backend`/`pg_cancel_backend`,
+  `dblink`/`dblink_exec`, the advisory-lock family, `pg_reload_conf`,
+  `pg_rotate_logfile`, `pg_sleep`, NOTIFY/LISTEN. That is still not a full
+  sandbox: privileged READ functions (`pg_read_file`, `pg_ls_dir`,
+  `pg_stat_file`, ...) are not enumerated by the word list, so a determined
+  superuser is contained by query-text inspection only up to those. The honest
+  mitigation is a dedicated non-superuser read role — see
   [Hardening checklist](#hardening-checklist).
 - Cypher-mode DML on existing labels (`SET` / `DELETE` / `DETACH DELETE`) is
   not rejected by the SQL guard: the cypher body sits inside a dollar-quoted
@@ -140,7 +146,7 @@ instead of `postgres`.
 | Per-IP rate limit | in-process fixed window (default 120/window, `AGEV_RATE_LIMIT`), POST/DELETE only, 429 + `Retry-After`, bucket map hard-capped at 4096 entries (stale prune, then oldest evicted) | `app.py` `_rate_check` |
 | Secure cookie over TLS | `Secure` added when the socket is ssl-wrapped or `X-Forwarded-Proto: https` (proxy terminates TLS — see docs/tls.md) | `app.py` `_cookie_attrs`, `_is_tls` |
 | Body cap & framing | 1 MiB (`AGEV_MAX_BODY`), 413 before the body is read; negative/unparseable `Content-Length` answered 400 with the connection closed; any response on a request whose declared body was not consumed — or that carries `Transfer-Encoding` — closes the connection (`Connection: close`), so leftover bytes can never be parsed as the next request | `app.py` `_body`, `_framing_ok`, `_BadLength` |
-| Read-only query mode | `SET default_transaction_read_only = on` at connect, every query wrapped `BEGIN READ ONLY … ROLLBACK`, guard on the FINAL executed SQL (one statement per request; COMMIT/ROLLBACK/ABORT/END/`set_config`/`default_transaction_read_only`/COPY/PROGRAM/lo_import/lo_export rejected wherever PostgreSQL treats them as code; "quoted" call bypasses rejected; SELECT/WITH/VALUES/TABLE/SHOW leading-keyword allowlist with `EXPLAIN [ANALYZE]` support), cypher body wrapped in a random dollar tag, optional `AGEV_QUERY_ALLOWLIST` regex hook | `app.py` `run_readonly_query`, `_scan_sql`, `_query_guard`, `_dollar_tag` |
+| Read-only query mode | `SET default_transaction_read_only = on` at connect, every query wrapped `BEGIN READ ONLY … ROLLBACK`, guard on the FINAL executed SQL (one statement per request; COMMIT/ROLLBACK/ABORT/END/`set_config`/`default_transaction_read_only`/COPY/PROGRAM/lo_import/lo_export/lo_create/lo_unlink, the DML verbs INSERT/UPDATE/DELETE/MERGE/TRUNCATE anywhere outside literals, and non-transactional side effects nextval/setval/pg_terminate_backend/pg_cancel_backend/dblink/dblink_exec/advisory-lock family/pg_reload_conf/pg_rotate_logfile/pg_sleep/NOTIFY/LISTEN rejected wherever PostgreSQL treats them as code; "quoted" call bypasses rejected; SELECT/WITH/VALUES/TABLE/SHOW leading-keyword allowlist with `EXPLAIN [ANALYZE | (option list)]` support), cypher body wrapped in a random dollar tag, optional `AGEV_QUERY_ALLOWLIST` regex hook | `app.py` `run_readonly_query`, `_scan_sql`, `_query_guard`, `_explain_inner`, `_dollar_tag` |
 | Session/DB lifecycle | DB sessions carry their owning login session; a lazy reaper closes DB sessions whose login session expired or idle > `AGEV_SESSION_TTL`; logout/disconnect close explicitly | `app.py` `_reap`, `Session` |
 | One-click connect | server-side from the vault profile; the stored password never returns to the browser | `app.py` `_connection_sub`, `_connect_core` |
 | Credential audit | test-enforced: no `localStorage.setItem` beyond the colour palette, no password in list/connect responses, `VAULT_FIELDS` excludes password | `tests/test_dat525_security.py` |

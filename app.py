@@ -563,6 +563,40 @@ FORBIDDEN_QWORDS = frozenset(
         "PROGRAM",
         "LO_IMPORT",
         "LO_EXPORT",
+        "LO_CREATE",
+        "LO_UNLINK",
+        # Data-modifying verbs anywhere outside literals/comments: a WITH-led
+        # CTE must not smuggle DELETE/UPDATE/INSERT/MERGE past the leading-
+        # keyword allowlist (DAT-525 r2 S3). AGE cypher bodies sit inside the
+        # dollar-quote literal, so this does not change the cypher-DML residual.
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "MERGE",
+        "TRUNCATE",
+        # Non-transactional side effects a read-only txn still permits and
+        # ROLLBACK does NOT undo (DAT-525 r2 S2).
+        "NEXTVAL",
+        "SETVAL",  # sequence state survives rollback
+        "PG_TERMINATE_BACKEND",
+        "PG_CANCEL_BACKEND",  # kill / cancel other sessions
+        "DBLINK",
+        "DBLINK_EXEC",  # out-of-DB writes
+        "PG_RELOAD_CONF",
+        "PG_ROTATE_LOGFILE",  # server-level side effects
+        "PG_SLEEP",  # DoS
+        # advisory-lock family (session / transaction lock state)
+        "PG_ADVISORY_LOCK",
+        "PG_ADVISORY_LOCK_SHARED",
+        "PG_ADVISORY_UNLOCK",
+        "PG_ADVISORY_UNLOCK_SHARED",
+        "PG_ADVISORY_UNLOCK_ALL",
+        "PG_ADVISORY_XACT_LOCK",
+        "PG_ADVISORY_XACT_LOCK_SHARED",
+        # async notify / listen (session state, not a read)
+        "NOTIFY",
+        "LISTEN",
+        "UNLISTEN",
     }
 )
 
@@ -682,6 +716,45 @@ def _scan_sql(text):
     return words, seps, quoted_calls, tail_dirty
 
 
+def _explain_inner(sql):
+    """The statement text after EXPLAIN and its optional option list.
+
+    Handles ``EXPLAIN <stmt>``, ``EXPLAIN ANALYZE <stmt>`` and the parenthesized
+    form ``EXPLAIN (ANALYZE, VERBOSE, ...) <stmt>`` (DAT-525 r2 S5: the option
+    list previously left VERBOSE as the first inner word and fail-closed a
+    benign read). The option list is skipped by balanced-paren scanning; any
+    malformed residue fails closed, because the inner leading keyword is then
+    re-checked against the read allowlist by the caller.
+    """
+    m = re.match(r"\s*EXPLAIN\b", sql, re.IGNORECASE)
+    if not m:
+        return sql
+    i, n = m.end(), len(sql)
+    while i < n and sql[i].isspace():
+        i += 1
+    if i < n and sql[i] == "(":
+        depth = 0
+        while i < n:
+            c = sql[i]
+            if c == "(":
+                depth += 1
+            elif c == ")":
+                depth -= 1
+                if depth == 0:
+                    i += 1
+                    break
+            i += 1
+        while i < n and sql[i].isspace():
+            i += 1
+    else:
+        m2 = re.match(r"ANALYZE\b", sql[i:], re.IGNORECASE)
+        if m2:
+            i += m2.end()
+            while i < n and sql[i].isspace():
+                i += 1
+    return sql[i:]
+
+
 def _query_guard(sql):
     """Layers 3+4: checks on the FINAL SQL string that will be executed.
 
@@ -718,10 +791,8 @@ def _query_guard(sql):
         raise ValueError("read-only mode: no statement keyword found")
     first = words[0][0].upper()
     if first == "EXPLAIN":
-        rest = [w.upper() for w, _ in words[1:]]
-        if rest and rest[0] == "ANALYZE":
-            rest = rest[1:]
-        if not rest or rest[0] not in _READ_KEYWORDS:
+        inner_words, _, _, _ = _scan_sql(_explain_inner(sql))
+        if not inner_words or inner_words[0][0].upper() not in _READ_KEYWORDS:
             raise ValueError("read-only mode: EXPLAIN needs an inner read-shaped statement")
     elif first not in _READ_KEYWORDS:
         raise ValueError(
