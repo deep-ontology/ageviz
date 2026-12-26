@@ -75,7 +75,11 @@ def _strict_cl(headers):
     if len(vals) != 1:
         return None
     raw = str(vals[0]).strip()
-    if not re.fullmatch(r"[0-9]+", raw):
+    # DAT-525 r4 (cursor r3 note 1): cap at 19 digits — int() on a huge digit
+    # string raises ValueError on Python builds with the integer-digit limit,
+    # which would crash _framing_ok/_send into a dropped connection instead
+    # of a clean 400.  19 digits already far exceeds any real body size.
+    if not re.fullmatch(r"[0-9]{1,19}", raw):
         return None
     return int(raw)
 
@@ -640,6 +644,32 @@ FORBIDDEN_QWORDS = frozenset(
         "CURSOR_TO_XMLSCHEMA",
         "SCHEMA_TO_XML",
         "SCHEMA_TO_XML_AND_XMLSCHEMA",
+        # DAT-525 r4 (cursor r3 blocker 4): ts_stat/ts_rewrite also execute
+        # SQL supplied as a literal (live: ts_stat ran pg_reload_conf()).
+        # tablefunc's crosstab/connectby likewise take SQL strings.
+        "TS_STAT",
+        "TS_REWRITE",
+        "CROSSTAB",
+        "CROSSTAB_HASH",
+        "CONNECTBY",
+        # DAT-525 r4 (cursor r3 note 2): more non-transactional side effects
+        # a read-only txn permits and ROLLBACK does not undo.  This list is
+        # NOT exhaustive — the durable fix is a non-superuser read role
+        # (tracked as a follow-up; see SECURITY.md hardening checklist).
+        "PG_SWITCH_WAL",
+        "PG_CREATE_RESTORE_POINT",
+        "PG_PROMOTE",
+        "PG_STAT_RESET",
+        "PG_STAT_RESET_SHARED",
+        "PG_LOGICAL_EMIT_MESSAGE",
+        "PG_CREATE_REPLICATION_SLOT",
+        "PG_DROP_REPLICATION_SLOT",
+        "PG_REPLICATION_SLOT_ADVANCE",
+        "PG_LOGICAL_SLOT_GET_CHANGES",
+        "DBLINK_CONNECT_U",
+        "DBLINK_OPEN",
+        "LO_FROM_BYTEA",
+        "LO_PUT",
         # async notify / listen (session state, not a read)
         "NOTIFY",
         "LISTEN",
@@ -653,6 +683,10 @@ _READ_KEYWORDS = frozenset({"SELECT", "WITH", "VALUES", "TABLE", "SHOW"})
 
 _WORD_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
 _DOLLAR_RE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
+# ASCII-only whitespace: Python's str.isspace() also accepts U+00A0/U+2003/
+# U+3000 etc., which PostgreSQL treats as identifier bytes, not separators
+# (DAT-525 r4).  Used wherever we skip whitespace between tokens.
+_ASCII_WS = " \t\n\r\f\v"
 
 # DAT-525 r3 (note 2, LIVE-confirmed): a cypher RETURN can call side-effect
 # SQL functions — pg_catalog.pg_reload_conf() executed on the real AGE
@@ -715,7 +749,7 @@ def _skip_ws_comments(text, i):
     EXPLAIN option-list scan (DAT-525 r3)."""
     n = len(text)
     while i < n:
-        if text[i].isspace():
+        if text[i] in _ASCII_WS:
             i += 1
         elif text.startswith("/*", i):
             depth = 1
@@ -742,11 +776,13 @@ def _skip_ws_comments(text, i):
 def _scan_sql(text):
     """PostgreSQL-faithful lexing for the read-only guard.
 
-    Returns (words, seps, quoted_calls, tail_dirty):
+    Returns (words, seps, quoted_calls, tail_dirty, dollar_bodies):
       words        [(word, at_statement_start)] outside literals/comments
       seps         positions of ';' outside literals/comments
       quoted_calls names of "..." identifiers directly followed by '('
       tail_dirty   a token occurs after the last ';'
+      dollar_bodies contents of each $tag$...$tag$ literal (for the cypher
+                   side-effect scan when the SQL calls cypher())
 
     Matches PostgreSQL on the forms the reviews missed: plain '...' strings
     (backslash is an ordinary character, '' doubling, but an ODD backslash
@@ -759,7 +795,7 @@ def _scan_sql(text):
     (UESCAPE can set any escape character) and non-ASCII characters outside
     literals/comments (é$$ is one identifier, $é$ a valid tag in PostgreSQL).
     """
-    words, seps, quoted_calls = [], [], []
+    words, seps, quoted_calls, dollar_bodies = [], [], [], []
     i, n = 0, len(text)
     stmt_start = True
     depth = 0  # nested /* */ comment depth
@@ -807,16 +843,13 @@ def _scan_sql(text):
                     j += 2
                     continue
                 if c == ch:
-                    if j + 1 < n and text[j + 1] == ch:
-                        j += 2
-                        continue
                     if not escapes:
-                        # DAT-525 r3 (B1e): adjacent string constants across
-                        # a newline concatenate and E'' escape mode
-                        # propagates, so an ODD backslash run before the
-                        # closing quote is ambiguous (plain vs escape
-                        # reading disagree on where the string ends).
-                        # Fail closed; an even run closes under both.
+                        # DAT-525 r3 (B1e) / r4: adjacent string constants
+                        # across a newline concatenate and E'' escape mode
+                        # propagates, so an ODD backslash run before ANY
+                        # quote (closing OR doubled) is ambiguous.  Check
+                        # parity BEFORE the doubling branch — r3 checked it
+                        # only on the close, so '\'' slipped through.
                         k, nb = j - 1, 0
                         while k > i and text[k] == "\\":
                             nb += 1
@@ -825,6 +858,9 @@ def _scan_sql(text):
                             raise ValueError(
                                 "read-only mode: ambiguous backslash escape before quote"
                             )
+                    if j + 1 < n and text[j + 1] == ch:
+                        j += 2
+                        continue
                     break
                 j += 1
             if ch == '"' and j < n:  # closed quoted identifier
@@ -832,7 +868,7 @@ def _scan_sql(text):
                 # DAT-525 r3 (B2a): comments between the identifier and the
                 # '(' also make it a call ("lo_export"/**/(...)).
                 while k < n:
-                    if text[k].isspace():
+                    if text[k] in _ASCII_WS:
                         k += 1
                     elif text.startswith("/*", k) or text.startswith("--", k):
                         k = _skip_ws_comments(text, k)
@@ -848,7 +884,13 @@ def _scan_sql(text):
         if m:
             tag = m.group(0)
             end = text.find(tag, i + len(tag))
-            i = n if end < 0 else end + len(tag)
+            if end < 0:
+                i = n
+            else:
+                # DAT-525 r4: capture the body so _query_guard can scan it
+                # for side-effect functions when the SQL calls cypher().
+                dollar_bodies.append(text[i + len(tag) : end])
+                i = end + len(tag)
             ev_end = i
             stmt_start = False
             continue
@@ -864,19 +906,22 @@ def _scan_sql(text):
             stmt_start = True
             i += 1
             continue
+        # DAT-525 r3 (B1c/B1d) / r4: PostgreSQL identifiers and dollar tags
+        # may contain non-ASCII letters (é$$ is one identifier, $é$ a valid
+        # tag); the ASCII-only regexes above cannot lex them faithfully, so
+        # fail closed outside literals/comments.  Check ord BEFORE isspace:
+        # Python calls U+00A0/U+2003/U+3000 whitespace, but PostgreSQL treats
+        # their high-bit bytes as identifier characters (r3's isspace-first
+        # order let NBSP$$ through).
+        if ord(ch) > 127:
+            raise ValueError(
+                "read-only mode: non-ASCII characters outside literals are not allowed"
+            )
         if not ch.isspace():
-            # DAT-525 r3 (B1c/B1d): PostgreSQL identifiers and dollar tags
-            # may contain non-ASCII letters (é$$ is one identifier, $é$ a
-            # valid tag); the ASCII-only regexes above cannot lex them
-            # faithfully, so fail closed outside literals/comments.
-            if ord(ch) > 127:
-                raise ValueError(
-                    "read-only mode: non-ASCII characters outside literals are not allowed"
-                )
             ev_end = i + 1
         i += 1
     tail_dirty = bool(seps) and ev_end > seps[-1]
-    return words, seps, quoted_calls, tail_dirty
+    return words, seps, quoted_calls, tail_dirty, dollar_bodies
 
 
 def _explain_inner(sql):
@@ -938,7 +983,7 @@ def _query_guard(sql):
     - leading keywords outside the read-shaped allowlist (EXPLAIN [ANALYZE]
       must wrap an allowlisted statement).
     """
-    words, seps, quoted_calls, tail_dirty = _scan_sql(sql)
+    words, seps, quoted_calls, tail_dirty, dollar_bodies = _scan_sql(sql)
     if seps and (len(seps) > 1 or tail_dirty):
         raise ValueError("read-only mode: exactly one statement per request")
     # word check
@@ -952,11 +997,21 @@ def _query_guard(sql):
     for name in quoted_calls:
         if name.upper() in FORBIDDEN_QWORDS:
             raise ValueError(f"read-only mode: quoted {name!r} is not allowed in queries")
+    # DAT-525 r4 (cursor r3 blocker 3): SQL mode can call cypher() directly,
+    # and the body sits in a dollar-quoted literal the word scan skips.  When
+    # the SQL calls cypher (plain or quoted), scan each dollar body for
+    # side-effect SQL functions — the same check cypher mode applies.
+    calls_cypher = any(w.upper() == "CYPHER" for w, _ in words) or any(
+        n.upper() == "CYPHER" for n in quoted_calls
+    )
+    if calls_cypher:
+        for body in dollar_bodies:
+            _cypher_func_guard(body)
     if not words:
         raise ValueError("read-only mode: no statement keyword found")
     first = words[0][0].upper()
     if first == "EXPLAIN":
-        inner_words, _, _, _ = _scan_sql(_explain_inner(sql))
+        inner_words, _, _, _, _ = _scan_sql(_explain_inner(sql))
         if not inner_words or inner_words[0][0].upper() not in _READ_KEYWORDS:
             raise ValueError("read-only mode: EXPLAIN needs an inner read-shaped statement")
     elif first not in _READ_KEYWORDS:

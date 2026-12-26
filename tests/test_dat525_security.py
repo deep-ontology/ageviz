@@ -790,7 +790,7 @@ class TestCypherModeEndToEnd(_GuardEnv):
         self.assertEqual(executed[0], "BEGIN READ ONLY")
         self.assertEqual(executed[-1], "ROLLBACK")
         sql = executed[1]
-        words, seps, quoted_calls, tail_dirty = app._scan_sql(sql)
+        words, seps, quoted_calls, tail_dirty, _dollar_bodies = app._scan_sql(sql)
         self.assertEqual(seps, [])  # single statement
         self.assertFalse(tail_dirty)
         self.assertIn("$_", sql)  # random tag present
@@ -1410,6 +1410,118 @@ class TestR3FramingReusedConn(unittest.TestCase):
             self.assertIn(b"400 Bad Request", data, repr(cl))
             self.assertIn(b"bad Content-Length", data, repr(cl))
             self.assertTrue(closed, repr(cl))
+
+
+class TestR4Bypasses(unittest.TestCase):
+    """DAT-525 r4 (cursor r3 blockers, LIVE-confirmed on real AGE 1.6.0):
+    doubled-quote parity skip, non-ASCII 'whitespace' (NBSP/em-space) ident
+    and dollar-tag bypasses, SQL-mode cypher() side-effect body, and
+    ts_stat/tablefunc SQL-in-literal execution.  Before the fix the three
+    write payloads CREATED public.pwn and ts_stat ran pg_reload_conf()
+    (scratch/dat525_r3_live_falsify.log)."""
+
+    T = "; COMMIT; BEGIN READ WRITE; CREATE TABLE public.pwn(x int); COMMIT; SELECT 1 --"
+
+    def _rejects(self, sql):
+        with self.assertRaises(ValueError, msg=repr(sql[:80])):
+            app._query_guard(sql)
+
+    def test_r4b1_doubled_quote_parity(self):
+        # r3 checked parity only on the closing quote; the '' doubling
+        # branch ran first, so '\'' slipped through.
+        self._rejects("SELECT E'a'\n'\\''" + self.T + "'")
+
+    def test_r4b2_nbsp_identifier(self):
+        self._rejects("SELECT 1 AS \u00a0$$" + self.T)
+
+    def test_r4b2_nbsp_dollar_tag(self):
+        self._rejects("SELECT $\u00a0$ ' $\u00a0$" + self.T)
+
+    def test_r4b2_emspace_identifier(self):
+        self._rejects("SELECT 1 AS \u2003$$" + self.T)
+
+    def test_r4b2_ideographic_space_identifier(self):
+        self._rejects("SELECT 1 AS \u3000$$" + self.T)
+
+    def test_r4b3_sqlmode_cypher_side_effect(self):
+        self._rejects(
+            "SELECT * FROM cypher('demo', $$ RETURN pg_catalog.pg_reload_conf() $$) AS (a agtype)"
+        )
+
+    def test_r4b3_sqlmode_cypher_lo_export(self):
+        self._rejects(
+            "SELECT * FROM cypher('demo', $$ RETURN lo_export(1, '/tmp/x') $$) AS (a agtype)"
+        )
+
+    def test_r4b3_quoted_cypher_call(self):
+        self._rejects("SELECT * FROM \"cypher\"('demo', $$ RETURN pg_sleep(10) $$) AS (a agtype)")
+
+    def test_r4b4_ts_stat(self):
+        self._rejects("SELECT * FROM ts_stat($$SELECT to_tsvector(pg_reload_conf()::text)$$)")
+
+    def test_r4b4_ts_rewrite_and_tablefunc(self):
+        self._rejects("SELECT ts_rewrite('a'::tsquery, 'SELECT 1')")
+        self._rejects("SELECT * FROM crosstab('SELECT 1') AS ct(a int)")
+        self._rejects("SELECT * FROM connectby('SELECT 1') AS cb(a int)")
+
+    def test_r4_note2_more_side_effects(self):
+        for sql in (
+            "SELECT pg_switch_wal()",
+            "SELECT pg_create_restore_point('x')",
+            "SELECT pg_promote()",
+            "SELECT pg_stat_reset()",
+            "SELECT pg_logical_emit_message(true, 'p', 'm')",
+            "SELECT dblink_connect_u('host=x')",
+            "SELECT dblink_open('c', 'SELECT 1')",
+            "SELECT lo_from_bytea(0, 'x')",
+            "SELECT lo_put(1, 0, 'x')",
+        ):
+            self._rejects(sql)
+
+    def test_r4_benign_controls_still_pass(self):
+        app._query_guard("SELECT 1")
+        app._query_guard("SELECT $$hello world$$")  # dollar DATA, no cypher call
+        app._query_guard(
+            "SELECT * FROM cypher('demo', $$ MATCH (n) RETURN count(n) $$) AS (a agtype)"
+        )  # benign cypher body in SQL mode
+        app._query_guard("SELECT 'caf\u00e9' AS label")  # non-ASCII inside literal
+        app._query_guard("SELECT 'a\\\\' AS s")  # even backslash run
+        app._query_guard("SELECT 1 -- comment\r\n")
+
+
+class TestR4StrictCl(unittest.TestCase):
+    """DAT-525 r4 (cursor r3 note 1): a huge Content-Length must be rejected
+    cleanly (None), not crash int() with the integer-digit-limit ValueError."""
+
+    def test_huge_cl_returns_none_not_crash(self):
+        class H:
+            def get_all(self, name):
+                return ["9" * 5000] if name == "Content-Length" else None
+
+            def get(self, name, default=None):
+                return default
+
+        self.assertIsNone(app._strict_cl(H()))
+
+    def test_19_digit_cl_accepted(self):
+        class H:
+            def get_all(self, name):
+                return ["9" * 19] if name == "Content-Length" else None
+
+            def get(self, name, default=None):
+                return default
+
+        self.assertEqual(app._strict_cl(H()), int("9" * 19))
+
+    def test_20_digit_cl_rejected(self):
+        class H:
+            def get_all(self, name):
+                return ["9" * 20] if name == "Content-Length" else None
+
+            def get(self, name, default=None):
+                return default
+
+        self.assertIsNone(app._strict_cl(H()))
 
 
 if __name__ == "__main__":
