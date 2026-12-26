@@ -105,8 +105,9 @@ class TestExportStructure(unittest.TestCase):
     def test_hash_is_parsed_on_load_and_connect_pins_graph(self):
         self.assertIn("restoreSnapshotFromHash();", self.src)
         self.assertIn("#snap=", self.src)
-        connect_body = extract_function(self.src, "connect")
-        self.assertIn("state.pendingGraph", connect_body)
+        # DAT-525: the pin-graph step moved from connect() into the shared
+        # onConnected() handler (manual + vault one-click both go through it)
+        self.assertIn("state.pendingGraph", extract_function(self.src, "onConnected"))
 
     def test_snapshot_never_serializes_the_password(self):
         body = extract_function(self.src, "buildSnapshot")

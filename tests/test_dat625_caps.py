@@ -105,7 +105,20 @@ class TestCapsModule(unittest.TestCase):
 
     def test_clamp_cypher_tail_adds_default(self):
         tail, n = caps.clamp_cypher_limit_tail(["ORDER BY", " x"])
-        self.assertEqual((tail, n), (["ORDER BY", " x", "LIMIT", " 200"], 200))
+        self.assertEqual((tail, n), (["ORDER BY", " x", " LIMIT", " 200"], 200))
+
+    def test_assemble_appends_default_limit_with_leading_space(self):
+        # DAT-525 r2 (note E): the appended LIMIT keyword needs its own
+        # leading space — direct segment concatenation otherwise produces
+        # `RETURN nLIMIT 200`, a syntax error (the old DML write-probe
+        # regressions were vacuous because of exactly this).
+        names, alias_map, tail, stripped = app.parse_return("MATCH (n) RETURN n")
+        head = app._split_head(stripped, tail)
+        tail, n = caps.clamp_cypher_limit_tail(tail)
+        text = app._assemble(head, tail, alias_map)
+        self.assertTrue(text.endswith("RETURN n LIMIT 200"))
+        self.assertNotIn("nLIMIT", text)
+        self.assertEqual(n, 200)
 
     def test_clamp_cypher_tail_clamps_over_limit(self):
         tail, n = caps.clamp_cypher_limit_tail(["LIMIT", " 5000"])
@@ -175,7 +188,9 @@ class TestQueryPathsParametrised(unittest.TestCase):
         for name, call in ALL_QUERY_ENDPOINTS:
             with self.subTest(endpoint=name):
                 h = _handler_with_session(rows=_vertex_rows(1500))
-                call(h, {"query": "MATCH (n) RETURN n", "graphs": None})
+                # mode=sql needs a read-shaped statement (DAT-525 r2 allowlist)
+                q = "SELECT v FROM t" if "mode=sql" in name else "MATCH (n) RETURN n"
+                call(h, {"query": q, "graphs": None})
                 self.assertEqual(len(h.sent), 1, f"{name}: no response")
                 code, body = h.sent[0]
                 self.assertEqual(code, 200)

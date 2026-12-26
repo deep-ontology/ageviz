@@ -10,6 +10,7 @@ import json
 import os
 import re
 import secrets
+import ssl
 import threading
 import time
 import urllib.request
@@ -47,6 +48,67 @@ SESSION_TTL = int(os.environ.get("AGEV_SESSION_TTL", "28800"))  # 8h
 LOGIN_MAX_FAILS = 5
 LOGIN_BACKOFF_BASE = 30  # seconds; first lockout window, doubles per extra failure
 LOGIN_BACKOFF_CAP = 900  # seconds
+
+
+class _BodyTooLarge(Exception):
+    """Content-Length over MAX_BODY: answered 413 without reading the socket."""
+
+
+class _BadLength(Exception):
+    """Unparseable or negative Content-Length (DAT-525 r2, B4): answered 400
+    with the connection closed (framing untrustworthy)."""
+
+
+def _strict_cl(headers):
+    """Content-Length, strictly (DAT-525 r3): exactly ONE header, digits
+    only.  Bare int() also accepts '+5', '1_0' and '0x2'-adjacent forms and
+    silently takes the first of duplicate headers — both desync a proxy's
+    framing from ours.  Returns None when untrustworthy, 0 when absent.
+    Falls back to .get() for the bare-handler test stub (no get_all)."""
+    get_all = getattr(headers, "get_all", None)
+    vals = get_all("Content-Length") if get_all is not None else None
+    if vals is None:
+        raw = headers.get("Content-Length")
+        if raw is None:
+            return 0
+        vals = [raw]
+    if len(vals) != 1:
+        return None
+    raw = str(vals[0]).strip()
+    # DAT-525 r4 (cursor r3 note 1): cap at 19 digits — int() on a huge digit
+    # string raises ValueError on Python builds with the integer-digit limit,
+    # which would crash _framing_ok/_send into a dropped connection instead
+    # of a clean 400.  19 digits already far exceeds any real body size.
+    if not re.fullmatch(r"[0-9]{1,19}", raw):
+        return None
+    return int(raw)
+
+
+# --- request hardening (DAT-525) ---------------------------------------------
+# CSRF: double-submit token. The cookie is issued on the entry GETs (/, /login),
+# read by the frontend (not HttpOnly) and echoed in the X-CSRF-Token header of
+# every state-changing request. SameSite=Lax already blocks cross-site POST
+# cookies in modern browsers; this token is the defence for the clients that
+# don't honour it.
+CSRF_COOKIE = "agev_csrf"
+# Per-IP fixed-window limiter on state-changing requests (POST/DELETE).
+RATE_LIMIT = int(os.environ.get("AGEV_RATE_LIMIT", "120"))  # requests per window
+RATE_WINDOW = 60.0  # seconds
+RATE_BUCKETS = {}  # ip -> [window_start, count]
+# Hard cap on the bucket map itself (DAT-525 r2, note B): stale buckets are
+# pruned at the limit, and beyond that the oldest-inserted bucket is evicted,
+# so a flood of distinct IPs cannot grow the map without bound.
+RATE_BUCKET_CAP = 4096
+# Request-body cap: /api/query etc. parse JSON bodies; reject oversized ones
+# before reading the socket.
+MAX_BODY = int(os.environ.get("AGEV_MAX_BODY", str(1 << 20)))  # 1 MiB
+# Optional query allowlist hook (DAT-525): when AGEV_QUERY_ALLOWLIST is set,
+# its regex must match the submitted query or the query is rejected before it
+# reaches the database. Unset (default): everything passes the read-only guard.
+QUERY_ALLOWLIST_RE = None
+_qa = os.environ.get("AGEV_QUERY_ALLOWLIST", "").strip()
+if _qa:
+    QUERY_ALLOWLIST_RE = re.compile(_qa)
 
 SERVER_CONN = {
     "host": os.environ.get("AGEV_HOST", ""),
@@ -493,6 +555,544 @@ def capped_cypher(cypher):
     return names, _assemble(head, tail, alias_map), limit
 
 
+# --- read-only query mode (DAT-525) ------------------------------------------
+# Four layers keep /api/query from writing:
+#   1. the connection itself: connect_db sets default_transaction_read_only=on,
+#      so every transaction on this session is read-only at the server — the
+#      backstop that catches anything the layers below could miss;
+#   2. run_readonly_query wraps every submitted query in BEGIN READ ONLY ...
+#      ROLLBACK;
+#   3. _query_guard scans the FINAL SQL that will be executed (after the
+#      cypher $$ wrapper is applied) with a PostgreSQL-faithful lexer
+#      (_scan_sql) and rejects transaction-control and server-side-effect
+#      words (COMMIT/ROLLBACK/ABORT/END end it; SET default_transaction_read_
+#      only or set_config would flip the session default; COPY ... TO
+#      PROGRAM/FILE and lo_import/lo_export are side effects a read-only
+#      transaction still permits), calls of those names via "quoted"
+#      identifiers, and any statement separator outside a literal or comment
+#      (psycopg2 speaks the simple protocol, so a submitted `;` would run a
+#      second statement — one request is one statement);
+#   4. leading keywords are allowlisted (SELECT/WITH/VALUES/TABLE/SHOW;
+#      EXPLAIN [ANALYZE] only over an allowlisted statement) — a viewer has
+#      no use for anything else, and DO/COPY/CREATE/INSERT/DROP/GRANT/...
+#      never reach a parse.
+FORBIDDEN_QWORDS = frozenset(
+    {
+        "COMMIT",
+        "ROLLBACK",
+        "ABORT",
+        "END",
+        "SET_CONFIG",
+        "DEFAULT_TRANSACTION_READ_ONLY",
+        "COPY",
+        "PROGRAM",
+        "LO_IMPORT",
+        "LO_EXPORT",
+        "LO_CREATE",
+        "LO_UNLINK",
+        # Data-modifying verbs anywhere outside literals/comments: a WITH-led
+        # CTE must not smuggle DELETE/UPDATE/INSERT/MERGE past the leading-
+        # keyword allowlist (DAT-525 r2 S3). AGE cypher bodies sit inside the
+        # dollar-quote literal, so this does not change the cypher-DML residual.
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "MERGE",
+        "TRUNCATE",
+        # Non-transactional side effects a read-only txn still permits and
+        # ROLLBACK does NOT undo (DAT-525 r2 S2).
+        "NEXTVAL",
+        "SETVAL",  # sequence state survives rollback
+        "PG_TERMINATE_BACKEND",
+        "PG_CANCEL_BACKEND",  # kill / cancel other sessions
+        "DBLINK",
+        "DBLINK_EXEC",  # out-of-DB writes
+        "PG_RELOAD_CONF",
+        "PG_ROTATE_LOGFILE",  # server-level side effects
+        "PG_SLEEP",  # DoS
+        # advisory-lock family (session / transaction lock state)
+        "PG_ADVISORY_LOCK",
+        "PG_ADVISORY_LOCK_SHARED",
+        "PG_ADVISORY_UNLOCK",
+        "PG_ADVISORY_UNLOCK_SHARED",
+        "PG_ADVISORY_UNLOCK_ALL",
+        "PG_ADVISORY_XACT_LOCK",
+        "PG_ADVISORY_XACT_LOCK_SHARED",
+        # DAT-525 r3: the try- variants were missing from the family
+        "PG_TRY_ADVISORY_LOCK",
+        "PG_TRY_ADVISORY_LOCK_SHARED",
+        "PG_TRY_ADVISORY_XACT_LOCK",
+        "PG_TRY_ADVISORY_XACT_LOCK_SHARED",
+        "PG_SLEEP_FOR",
+        "PG_SLEEP_UNTIL",  # DoS variants of pg_sleep
+        "PG_NOTIFY",  # function form of NOTIFY
+        "DBLINK_CONNECT",
+        "DBLINK_SEND_QUERY",
+        "DBLINK_CANCEL",  # out-of-DB connection/query control
+        # *_to_xml family executes SQL supplied as a literal, hiding any
+        # denied call from the word scan (DAT-525 r3)
+        "QUERY_TO_XML",
+        "QUERY_TO_XMLSCHEMA",
+        "QUERY_TO_XML_AND_XMLSCHEMA",
+        "DATABASE_TO_XML",
+        "DATABASE_TO_XMLSCHEMA",
+        "DATABASE_TO_XML_AND_XMLSCHEMA",
+        "TABLE_TO_XML",
+        "TABLE_TO_XMLSCHEMA",
+        "TABLE_TO_XML_AND_XMLSCHEMA",
+        "CURSOR_TO_XML",
+        "CURSOR_TO_XMLSCHEMA",
+        "SCHEMA_TO_XML",
+        "SCHEMA_TO_XML_AND_XMLSCHEMA",
+        # DAT-525 r4 (cursor r3 blocker 4): ts_stat/ts_rewrite also execute
+        # SQL supplied as a literal (live: ts_stat ran pg_reload_conf()).
+        # tablefunc's crosstab/connectby likewise take SQL strings.
+        "TS_STAT",
+        "TS_REWRITE",
+        "CROSSTAB",
+        "CROSSTAB_HASH",
+        "CONNECTBY",
+        # DAT-525 r5 (panel r4 S1 named pg_read_file): server file-read /
+        # directory-listing family — superuser-only confidentiality reads a
+        # read-only txn permits (live @3300eb7: pg_read_file('/etc/hostname')
+        # returned the container hostname, pg_ls_dir('.') listed PGDATA).
+        # Information disclosure, not a write — denied on the superuser conn.
+        "PG_READ_FILE",
+        "PG_READ_BINARY_FILE",
+        "PG_LS_DIR",
+        "PG_STAT_FILE",
+        "PG_LS_LOGDIR",
+        "PG_LS_WALDIR",
+        "PG_LS_TMPDIR",
+        "PG_LS_ARCHIVE_STATUSDIR",
+        # cursor r5 note 3: same-family variants (PG16+ directory listings;
+        # tablefunc crosstab2/3/4 also take SQL text when installed).
+        "PG_LS_REPLSLOTDIR",
+        "PG_LS_LOGICALSNAPDIR",
+        "PG_LS_LOGICALMAPDIR",
+        "CROSSTAB2",
+        "CROSSTAB3",
+        "CROSSTAB4",
+        # DAT-525 r4 (cursor r3 note 2): more non-transactional side effects
+        # a read-only txn permits and ROLLBACK does not undo.  This list is
+        # NOT exhaustive — the durable fix is a non-superuser read role
+        # (DAT-727; see SECURITY.md hardening checklist).
+        "PG_SWITCH_WAL",
+        "PG_CREATE_RESTORE_POINT",
+        "PG_PROMOTE",
+        "PG_STAT_RESET",
+        "PG_STAT_RESET_SHARED",
+        "PG_LOGICAL_EMIT_MESSAGE",
+        "PG_CREATE_REPLICATION_SLOT",
+        "PG_DROP_REPLICATION_SLOT",
+        "PG_REPLICATION_SLOT_ADVANCE",
+        "PG_LOGICAL_SLOT_GET_CHANGES",
+        "DBLINK_CONNECT_U",
+        "DBLINK_OPEN",
+        "LO_FROM_BYTEA",
+        "LO_PUT",
+        # async notify / listen (session state, not a read)
+        "NOTIFY",
+        "LISTEN",
+        "UNLISTEN",
+    }
+)
+
+
+_READ_KEYWORDS = frozenset({"SELECT", "WITH", "VALUES", "TABLE", "SHOW"})
+
+
+_WORD_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
+_DOLLAR_RE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
+# ASCII-only whitespace: Python's str.isspace() also accepts U+00A0/U+2003/
+# U+3000 etc., which PostgreSQL treats as identifier bytes, not separators
+# (DAT-525 r4).  Used wherever we skip whitespace between tokens.
+_ASCII_WS = " \t\n\r\f\v"
+
+# DAT-525 r3 (note 2, LIVE-confirmed): a cypher RETURN can call side-effect
+# SQL functions — pg_catalog.pg_reload_conf() executed on the real AGE
+# container.  The cypher body sits inside the dollar-quote literal where
+# the SQL word scan cannot see it, so the raw cypher text gets its own
+# scan over the FUNCTION-shaped subset of the denylist.  Statement words
+# (incl. cypher DML CREATE/SET/DELETE/MERGE) are excluded: they remain the
+# documented rollback-contained residual, not this guard's business.
+_CYPHER_STMT_WORDS = frozenset(
+    {
+        "COMMIT",
+        "ROLLBACK",
+        "ABORT",
+        "END",
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "MERGE",
+        "TRUNCATE",
+        "COPY",
+        "PROGRAM",
+        "NOTIFY",
+        "LISTEN",
+        "UNLISTEN",
+        "DEFAULT_TRANSACTION_READ_ONLY",
+    }
+)
+FORBIDDEN_CYPHER_FUNCS = FORBIDDEN_QWORDS - _CYPHER_STMT_WORDS
+
+
+def _cypher_func_guard(text):
+    """Reject side-effect SQL function names anywhere in the cypher body
+    (schema-qualified calls included: the function name is its own word).
+    Fail-closed: a name inside a cypher string literal is also rejected."""
+    for m in _WORD_RE.finditer(text):
+        if m.group(0).upper() in FORBIDDEN_CYPHER_FUNCS:
+            raise ValueError(f"read-only mode: {m.group(0)} is not allowed in cypher queries")
+
+
+def _is_escape_string(text, i):
+    """True if the quote at i is part of E'...' / U&'...' / U&"..." syntax —
+    backslash escapes active.  PostgreSQL's longest-match rule: the E or U&
+    must stand alone, not continue a longer identifier (x_E'...' is an
+    identifier plus a PLAIN string)."""
+    if i == 0:
+        return False
+    prev = text[i - 1]
+    if prev in ("E", "e"):
+        before = i - 2
+        return before < 0 or not (text[before].isalnum() or text[before] in "_$")
+    if prev == "&" and i >= 2 and text[i - 2] in ("U", "u"):
+        before = i - 3
+        return before < 0 or not (text[before].isalnum() or text[before] in "_$")
+    return False
+
+
+def _skip_ws_comments(text, i):
+    """Advance past whitespace, nested /* */ comments and -- line comments
+    (which end at \\r or \\n).  Used by the quoted-call check and the
+    EXPLAIN option-list scan (DAT-525 r3)."""
+    n = len(text)
+    while i < n:
+        if text[i] in _ASCII_WS:
+            i += 1
+        elif text.startswith("/*", i):
+            depth = 1
+            i += 2
+            while i < n and depth:
+                if text.startswith("/*", i):
+                    depth += 1
+                    i += 2
+                elif text.startswith("*/", i):
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+        elif text.startswith("--", i):
+            e1 = text.find("\n", i)
+            e2 = text.find("\r", i)
+            ends = [x for x in (e1, e2) if x >= 0]
+            i = n if not ends else min(ends) + 1
+        else:
+            break
+    return i
+
+
+def _scan_sql(text):
+    """PostgreSQL-faithful lexing for the read-only guard.
+
+    Returns (words, seps, quoted_calls, tail_dirty, dollar_bodies, quote_bodies):
+      words        [(word, at_statement_start)] outside literals/comments
+      seps         positions of ';' outside literals/comments
+      quoted_calls names of "..." identifiers directly followed by '('
+      tail_dirty   a token occurs after the last ';'
+      dollar_bodies contents of each $tag$...$tag$ literal (for the cypher
+                   side-effect scan when the SQL calls cypher())
+      quote_bodies raw contents of each closed '...' / E'...' literal (r5:
+                   scanned the same way when the SQL calls cypher() —
+                   defense in depth; AGE 1.6.0 itself requires a dollar-quoted
+                   cypher body, live-verified in DAT-525 r5)
+
+    Matches PostgreSQL on the forms the reviews missed: plain '...' strings
+    (backslash is an ordinary character, '' doubling, but an ODD backslash
+    run before the closing quote fails closed — E'' concatenation across a
+    newline makes it ambiguous), E'...' (backslash escapes + doubling),
+    "..." identifiers, $tag$ dollar quotes (any ASCII tag), -- line comments
+    (ending at \\r OR \\n), nested /* */ comments, and $ inside unquoted
+    identifiers (`a$$` is one identifier).  Fails closed on forms the
+    ASCII-only regexes cannot lex faithfully: U&'...' / U&"..." literals
+    (UESCAPE can set any escape character) and non-ASCII characters outside
+    literals/comments (é$$ is one identifier, $é$ a valid tag in PostgreSQL).
+    """
+    words, seps, quoted_calls, dollar_bodies, quote_bodies = [], [], [], [], []
+    i, n = 0, len(text)
+    stmt_start = True
+    depth = 0  # nested /* */ comment depth
+    ev_end = 0  # end position of the last real token
+    while i < n:
+        ch = text[i]
+        if depth:
+            if text.startswith("/*", i):
+                depth += 1
+                i += 2
+            elif text.startswith("*/", i):
+                depth = max(0, depth - 1)
+                i += 2
+            else:
+                i += 1
+            continue
+        if ch == "/" and text.startswith("/*", i):
+            depth = 1
+            i += 2
+            continue
+        if ch == "-" and text.startswith("--", i):
+            # PostgreSQL ends a -- comment at \r OR \n (DAT-525 r3 B1a:
+            # looking only for \n swallowed a CR-terminated tail whole).
+            e1 = text.find("\n", i)
+            e2 = text.find("\r", i)
+            ends = [x for x in (e1, e2) if x >= 0]
+            i = n if not ends else min(ends) + 1
+            continue
+        if ch in "'\"":
+            # DAT-525 r3 (B1b/B2b): U&'...' / U&"..." Unicode-escape literals
+            # obey UESCAPE, not backslash — the scanner cannot be faithful
+            # to every UESCAPE choice, so fail closed and reject the form.
+            if (
+                i >= 2
+                and text[i - 1] == "&"
+                and text[i - 2] in "Uu"
+                and (i == 2 or not (text[i - 3].isalnum() or text[i - 3] in "_$"))
+            ):
+                raise ValueError("read-only mode: U& unicode-escape literals are not allowed")
+            escapes = _is_escape_string(text, i)
+            j = i + 1
+            while j < n:
+                c = text[j]
+                if escapes and c == "\\":
+                    j += 2
+                    continue
+                if c == ch:
+                    if not escapes:
+                        # DAT-525 r3 (B1e) / r4: adjacent string constants
+                        # across a newline concatenate and E'' escape mode
+                        # propagates, so an ODD backslash run before ANY
+                        # quote (closing OR doubled) is ambiguous.  Check
+                        # parity BEFORE the doubling branch — r3 checked it
+                        # only on the close, so '\'' slipped through.
+                        k, nb = j - 1, 0
+                        while k > i and text[k] == "\\":
+                            nb += 1
+                            k -= 1
+                        if nb % 2:
+                            raise ValueError(
+                                "read-only mode: ambiguous backslash escape before quote"
+                            )
+                    if j + 1 < n and text[j + 1] == ch:
+                        j += 2
+                        continue
+                    break
+                j += 1
+            if ch == '"' and j < n:  # closed quoted identifier
+                k = j + 1
+                # DAT-525 r3 (B2a): comments between the identifier and the
+                # '(' also make it a call ("lo_export"/**/(...)).
+                while k < n:
+                    if text[k] in _ASCII_WS:
+                        k += 1
+                    elif text.startswith("/*", k) or text.startswith("--", k):
+                        k = _skip_ws_comments(text, k)
+                    else:
+                        break
+                if k < n and text[k] == "(":
+                    quoted_calls.append(text[i + 1 : j])
+            if ch == "'" and j < n:  # closed single-quoted literal (r5)
+                # Raw contents (escapes/doubling left as-is) for the cypher
+                # side-effect scan; the guard only reads it when cypher() is
+                # called, so ordinary string data is never word-scanned.
+                quote_bodies.append(text[i + 1 : j])
+            i = j + 1 if j < n else n
+            ev_end = i
+            stmt_start = False
+            continue
+        m = _DOLLAR_RE.match(text, i)
+        if m:
+            tag = m.group(0)
+            end = text.find(tag, i + len(tag))
+            if end < 0:
+                i = n
+            else:
+                # DAT-525 r4: capture the body so _query_guard can scan it
+                # for side-effect functions when the SQL calls cypher().
+                dollar_bodies.append(text[i + len(tag) : end])
+                i = end + len(tag)
+            ev_end = i
+            stmt_start = False
+            continue
+        wm = _WORD_RE.match(text, i)
+        if wm:
+            words.append((wm.group(0), stmt_start))
+            stmt_start = False
+            i += len(wm.group(0))
+            ev_end = i
+            continue
+        if ch == ";":
+            seps.append(i)
+            stmt_start = True
+            i += 1
+            continue
+        # DAT-525 r3 (B1c/B1d) / r4: PostgreSQL identifiers and dollar tags
+        # may contain non-ASCII letters (é$$ is one identifier, $é$ a valid
+        # tag); the ASCII-only regexes above cannot lex them faithfully, so
+        # fail closed outside literals/comments.  Check ord BEFORE isspace:
+        # Python calls U+00A0/U+2003/U+3000 whitespace, but PostgreSQL treats
+        # their high-bit bytes as identifier characters (r3's isspace-first
+        # order let NBSP$$ through).
+        if ord(ch) > 127:
+            raise ValueError(
+                "read-only mode: non-ASCII characters outside literals are not allowed"
+            )
+        if not ch.isspace():
+            ev_end = i + 1
+        i += 1
+    tail_dirty = bool(seps) and ev_end > seps[-1]
+    return words, seps, quoted_calls, tail_dirty, dollar_bodies, quote_bodies
+
+
+def _explain_inner(sql):
+    """The statement text after EXPLAIN and its optional option list.
+
+    Handles ``EXPLAIN <stmt>``, ``EXPLAIN ANALYZE <stmt>`` and the parenthesized
+    form ``EXPLAIN (ANALYZE, VERBOSE, ...) <stmt>`` (DAT-525 r2 S5: the option
+    list previously left VERBOSE as the first inner word and fail-closed a
+    benign read). The option list is skipped by balanced-paren scanning; any
+    malformed residue fails closed, because the inner leading keyword is then
+    re-checked against the read allowlist by the caller.
+    """
+    m = re.match(r"\s*EXPLAIN\b", sql, re.IGNORECASE)
+    if not m:
+        return sql
+    i, n = m.end(), len(sql)
+    i = _skip_ws_comments(sql, i)
+    if i < n and sql[i] == "(":
+        depth = 0
+        while i < n:
+            # DAT-525 r3: a comment inside the option list must not hide
+            # the closing paren (EXPLAIN (ANALYZE /*) SELECT */) CREATE …).
+            if sql.startswith("/*", i) or sql.startswith("--", i):
+                i = _skip_ws_comments(sql, i)
+                continue
+            c = sql[i]
+            if c == "(":
+                depth += 1
+            elif c == ")":
+                depth -= 1
+                if depth == 0:
+                    i += 1
+                    break
+            i += 1
+        i = _skip_ws_comments(sql, i)
+    else:
+        m2 = re.match(r"ANALYZE\b", sql[i:], re.IGNORECASE)
+        if m2:
+            i += m2.end()
+            i = _skip_ws_comments(sql, i)
+    return sql[i:]
+
+
+def _query_guard(sql):
+    """Layers 3+4: checks on the FINAL SQL string that will be executed.
+
+    END is only transaction control as a statement-initial word (SQL
+    `COMMIT`'s synonym); as `end(n)` (AGE edge-endpoint function) or the tail
+    of a CASE expression it is legitimate.
+
+    Rejects:
+    - multi-statement text: psycopg2 speaks the simple protocol, so a `;`
+      outside literals/comments would run a second statement; a separator is
+      allowed only at the very end (only whitespace/comments may follow it);
+    - transaction-control / side-effect words anywhere outside literals and
+      comments;
+    - forbidden names in "quoted" call position ("set_config"(...) bypasses
+      an unquoted word scan);
+    - leading keywords outside the read-shaped allowlist (EXPLAIN [ANALYZE]
+      must wrap an allowlisted statement).
+    """
+    words, seps, quoted_calls, tail_dirty, dollar_bodies, quote_bodies = _scan_sql(sql)
+    if seps and (len(seps) > 1 or tail_dirty):
+        raise ValueError("read-only mode: exactly one statement per request")
+    # word check
+    for word, stmt_start in words:
+        w = word.upper()
+        if w == "END" and not stmt_start:
+            continue
+        if w in FORBIDDEN_QWORDS:
+            raise ValueError(f"read-only mode: {word} is not allowed in queries")
+    # quoted-call check
+    for name in quoted_calls:
+        if name.upper() in FORBIDDEN_QWORDS:
+            raise ValueError(f"read-only mode: quoted {name!r} is not allowed in queries")
+    # DAT-525 r4 (cursor r3 blocker 3): SQL mode can call cypher() directly,
+    # and the body sits in a quoted literal the word scan skips.  When the
+    # SQL calls cypher (plain or quoted), scan each body for side-effect SQL
+    # functions — the same check cypher mode applies.  r5 (panel r4 S1):
+    # single-quoted / E'' bodies are scanned too.  AGE 1.6.0 itself rejects
+    # a non-dollar-quoted cypher body ("a dollar-quoted string constant is
+    # expected", live-verified even for a benign body), so this closes a
+    # LATENT guard gap — defense in depth, not an open bypass on this engine.
+    calls_cypher = any(w.upper() == "CYPHER" for w, _ in words) or any(
+        n.upper() == "CYPHER" for n in quoted_calls
+    )
+    if calls_cypher:
+        for body in dollar_bodies + quote_bodies:
+            _cypher_func_guard(body)
+    if not words:
+        raise ValueError("read-only mode: no statement keyword found")
+    first = words[0][0].upper()
+    if first == "EXPLAIN":
+        # Bodies need no re-scan here: the outer _scan_sql above already
+        # captured them from the full SQL (EXPLAIN prefix included).
+        inner_words, _, _, _, _, _ = _scan_sql(_explain_inner(sql))
+        if not inner_words or inner_words[0][0].upper() not in _READ_KEYWORDS:
+            raise ValueError("read-only mode: EXPLAIN needs an inner read-shaped statement")
+    elif first not in _READ_KEYWORDS:
+        raise ValueError(
+            "read-only mode: statements must start with "
+            + ", ".join(sorted(_READ_KEYWORDS))
+            + " (or EXPLAIN over them)"
+        )
+
+
+def _dollar_tag(text):
+    """A dollar-quote tag absent from the given text, for wrapping the cypher
+    body: `$` + 16 random hex chars + `$`.  A user-supplied `$$` cannot close
+    (or open) the wrapper, which was the B1 cypher-mode escape; fail closed
+    if a collision ever happens."""
+    for _ in range(5):
+        tag = "$_" + secrets.token_hex(8) + "$"
+        if tag not in text:
+            return tag
+    raise ValueError("cannot mint a safe dollar-quote tag for this query")
+
+
+def run_readonly_query(conn, sql):
+    """Layer 2: run the (guard-checked, single-statement) SQL inside
+    BEGIN READ ONLY ... ROLLBACK.
+
+    With layer 3 enforcing one statement per request, the wrapped statement
+    cannot itself be transaction control, so the transaction ends only at the
+    ROLLBACK; layer 1 (default_transaction_read_only=on) remains the backstop
+    for anything the guard could miss.
+    """
+    cur = conn.cursor()
+    cur.execute("BEGIN READ ONLY")
+    try:
+        cur.execute(sql)
+        desc = [d[0] for d in cur.description] if cur.description else []
+        rows = cur.fetchall()
+    finally:
+        try:
+            cur.execute("ROLLBACK")
+        except Exception:
+            pass
+    return desc, rows
+
+
 # --- login / session auth (DAT-622) -----------------------------------------
 
 
@@ -600,6 +1200,7 @@ def connect_db(cfg):
     cur = conn.cursor()
     cur.execute("LOAD 'age'")
     cur.execute('SET search_path = ag_catalog, "$user", public')
+    cur.execute("SET default_transaction_read_only = on")  # DAT-525: read-only viewer session
     return conn
 
 
@@ -608,6 +1209,8 @@ class Session:
         self.conn = None
         self.cfg = None
         self.lock = threading.Lock()
+        self.auth_sid = None  # owning login session id (DAT-525 reap linkage)
+        self.last_used = _now()  # DAT-525: idle-reap stamp
 
     def ensure_conn(self):
         """Return a live connection, reconnecting from the stored config if dead.
@@ -633,6 +1236,36 @@ class Session:
             except Exception:
                 pass
             self.conn = None
+
+
+def _reap():
+    """Close DB sessions whose login session is gone or idle past TTL (DAT-525).
+
+    Lazy reaper: runs under LOCK on every _authed() call, so expired login
+    sessions are pruned and their DB connections explicitly closed at the
+    next request.  SESSIONS records without last_used/auth_sid (i.e. the
+    bare-handler test fakes) are left alone.  (DAT-525 r2, note G: sessions
+    are collected under LOCK but closed only after it is released — sess.close
+    can block on network I/O and must not hold the global lock.)
+    """
+    now = _now()
+    doomed = []
+    with LOCK:
+        for sid, entry in list(AUTH_SESSIONS.items()):
+            if now >= entry["expires"]:
+                AUTH_SESSIONS.pop(sid, None)
+        for sid, sess in list(SESSIONS.items()):
+            auth = getattr(sess, "auth_sid", None)
+            if AUTH_ENABLED and auth and auth not in AUTH_SESSIONS:
+                SESSIONS.pop(sid, None)
+                doomed.append(sess)
+                continue
+            lu = getattr(sess, "last_used", None)
+            if lu is not None and now - lu > SESSION_TTL:
+                SESSIONS.pop(sid, None)
+                doomed.append(sess)
+    for sess in doomed:
+        sess.close()
 
 
 def _retry_operational(sess, fn):
@@ -675,6 +1308,24 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
         items = extra.items() if isinstance(extra, dict) else (extra or [])
+        if (
+            self.command == "GET"
+            and urlparse(self.path).path in ("/", "/index.html", "/login")
+            and not self._cookie(CSRF_COOKIE)
+        ):
+            items = list(items) + [
+                (
+                    "Set-Cookie",
+                    f"{CSRF_COOKIE}={secrets.token_urlsafe(18)}; {self._cookie_attrs(httponly=False)}",
+                )
+            ]
+        if not self._framing_ok():
+            # DAT-525 r2 (B3): the request body was declared but not consumed
+            # (or the framing is untrustworthy) — leftover bytes would be
+            # parsed as the next request on this keep-alive connection, so
+            # the connection must die with this response.
+            items = list(items) + [("Connection", "close")]
+            self.close_connection = True
         for k, v in items:
             self.send_header(k, v)
         self.end_headers()
@@ -691,6 +1342,77 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return c[name].value if name in c else None
 
+    # ---------- DAT-525 request hardening ----------
+    def _cookie_attrs(self, httponly=True):
+        attrs = "Path=/; HttpOnly; SameSite=Lax"
+        if not httponly:
+            attrs = "Path=/; SameSite=Lax"
+        if self._is_tls():
+            attrs += "; Secure"
+        return attrs
+
+    def _is_tls(self):
+        conn = getattr(self, "connection", None)
+        if isinstance(conn, ssl.SSLSocket):
+            return True
+        return (self.headers.get("X-Forwarded-Proto") or "").strip().lower() == "https"
+
+    def _framing_ok(self):
+        """DAT-525 r2 (B3): False when the request framing was not consumed —
+        either the declared body was never read by the route (it would be
+        parsed as the NEXT request on this keep-alive connection) or the
+        Content-Length/Transfer-Encoding framing is untrustworthy.  Any
+        response on such a request must close the connection."""
+        if self.headers.get("Transfer-Encoding"):
+            return False
+        n = _strict_cl(self.headers)
+        if n is None or n < 0:
+            return False
+        return not (n > 0 and not getattr(self, "_body_consumed", False))
+
+    def handle_one_request(self):
+        # DAT-525 r3 (cursor r2 blocker 2, LIVE-confirmed): ONE Handler
+        # instance serves every request on a keep-alive connection, so the
+        # consumed-body flag must reset per request — otherwise a single
+        # consumed body legitimises every later UNREAD body and smuggling
+        # returns on the second request.
+        self._body_consumed = False
+        super().handle_one_request()
+
+    def _csrf_ok(self):
+        # compare_digest on encoded bytes: non-ASCII tokens would raise
+        # TypeError on str inputs (traceback + dropped connection on DELETE).
+        tok = str(self.headers.get("X-CSRF-Token") or "")
+        return bool(tok) and secrets.compare_digest(
+            tok.encode(), str(self._cookie(CSRF_COOKIE) or "").encode()
+        )
+
+    def _auth_sid(self):
+        return (self._authed() or (None,))[0]
+
+    def _rate_check(self):
+        ip = (getattr(self, "client_address", None) or ("no-peer",))[0]
+        now = _now()
+        with LOCK:
+            start, n = RATE_BUCKETS.get(ip, (now, 0))
+            if now - start >= RATE_WINDOW:
+                start, n = now, 0
+            n += 1
+            if len(RATE_BUCKETS) >= RATE_BUCKET_CAP and ip not in RATE_BUCKETS:
+                # hard cap (DAT-525 r2, note B): prune stale buckets, then
+                # evict the oldest-inserted until the map fits — a flood of
+                # distinct IPs in one window cannot grow the map
+                # beyond RATE_BUCKET_CAP entries.
+                cutoff = now - RATE_WINDOW
+                for k in [k for k, (s, _) in RATE_BUCKETS.items() if s < cutoff]:
+                    RATE_BUCKETS.pop(k, None)
+                while len(RATE_BUCKETS) >= RATE_BUCKET_CAP:
+                    RATE_BUCKETS.pop(next(iter(RATE_BUCKETS)))
+            RATE_BUCKETS[ip] = (start, n)
+            if n > RATE_LIMIT:
+                return False, int(start + RATE_WINDOW - now) + 1
+            return True, 0
+
     def _cookie_sid(self):
         return self._cookie(SESSION_COOKIE), None
 
@@ -703,6 +1425,7 @@ class Handler(BaseHTTPRequestHandler):
         Open mode (AUTH_ENABLED False): an anonymous session — every route
         serves without login.
         """
+        _reap()
         if not AUTH_ENABLED:
             return "anon", {"user": "anon", "expires": float("inf")}
         sid = self._cookie(AUTH_COOKIE)
@@ -725,6 +1448,7 @@ class Handler(BaseHTTPRequestHandler):
         sid, _ = self._cookie_sid()
         with LOCK:
             if sid and sid in SESSIONS:
+                SESSIONS[sid].last_used = _now()  # DAT-525: idle-reap stamp
                 return sid, SESSIONS[sid], False
         if not create:
             return None, None, False
@@ -735,7 +1459,12 @@ class Handler(BaseHTTPRequestHandler):
         return sid, sess, True
 
     def _body(self):
-        n = int(self.headers.get("Content-Length") or 0)
+        n = _strict_cl(self.headers)
+        if n is None:
+            raise _BadLength()
+        if n > MAX_BODY:
+            raise _BodyTooLarge()
+        self._body_consumed = True  # framing intact even if JSON parsing fails
         if not n:
             return {}
         return json.loads(self.rfile.read(n).decode("utf-8", "replace"))
@@ -743,6 +1472,10 @@ class Handler(BaseHTTPRequestHandler):
     # ---------- routes ----------
     def do_GET(self):
         path = urlparse(self.path).path
+        if self.headers.get("Transfer-Encoding"):
+            # DAT-525 r2 (B3): BaseHTTPRequestHandler never de-chunks; a
+            # chunked body would desync the connection framing.
+            return self._send(400, {"error": "Transfer-Encoding requests are not supported"})
         if path == "/healthz":
             return self._send(200, {"ok": True})
         if path in ("/", "/index.html"):
@@ -800,12 +1533,25 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urlparse(self.path).path
         try:
+            if self.headers.get("Transfer-Encoding"):
+                # DAT-525 r2 (B3): BaseHTTPRequestHandler never de-chunks; a
+                # chunked body would desync the connection framing.
+                return self._send(400, {"error": "Transfer-Encoding requests are not supported"})
+            ok, retry = self._rate_check()
+            if not ok:
+                return self._send(
+                    429,
+                    {"error": "rate limit exceeded"},
+                    extra={"Retry-After": str(retry)},
+                )
             if path == "/api/login" and not AUTH_ENABLED:
                 return self._send(400, {"error": "authentication disabled (open mode)"})
             if path == "/api/login":
                 return self._login(self._body())
             if not self._authed():
                 return self._send(401, {"error": "unauthorized"})
+            if not self._csrf_ok():
+                return self._send(403, {"error": "missing or bad CSRF token"})
             if path == "/api/connect":
                 return self._connect(self._body())
             if path == "/api/connections":
@@ -834,6 +1580,10 @@ class Handler(BaseHTTPRequestHandler):
                 with LOCK:
                     SESSIONS.pop(sid, None)
                 return self._send(200, {"ok": True})
+        except _BodyTooLarge:
+            return self._send(413, {"error": f"request body exceeds {MAX_BODY} bytes"})
+        except _BadLength:
+            return self._send(400, {"error": "bad Content-Length header"})
         except psycopg2.Error as e:
             msg = str(e).strip().splitlines()[0] if str(e).strip() else "database error"
             return self._send(400, {"error": msg})
@@ -854,19 +1604,27 @@ class Handler(BaseHTTPRequestHandler):
             cfg = dict(SERVER_CONN, graph=cfg["graph"] or SERVER_CONN["graph"])
         if not cfg["host"] or not cfg["user"]:
             raise ValueError("host and user are required")
+        return self._connect_core(cfg)
+
+    def _connect_core(self, cfg):
+        """Shared connect machinery for manual connect and vault one-click.
+
+        DAT-525 credential audit fix: the one-click endpoint now connects
+        server-side from the vault profile — the stored password is never
+        returned to the browser.  The response carries non-secret connection
+        info instead, and the DB session records its owning login session for
+        the session reaper.
+        """
         conn = connect_db(cfg)
         sid, sess, new = self._session()
         with sess.lock:
             sess.close()
             sess.conn, sess.cfg = conn, cfg
+        sess.auth_sid = self._auth_sid()
         graphs = [r[0] for r in self._fetch_all(conn, "SELECT name FROM ag_catalog.ag_graph")]
         graph = cfg["graph"] if cfg["graph"] in graphs else (graphs[0] if graphs else "")
         sess.cfg["graph"] = graph
-        extra = (
-            {"Set-Cookie": f"{SESSION_COOKIE}={sid}; Path=/; HttpOnly; SameSite=Lax"}
-            if new
-            else None
-        )
+        extra = {"Set-Cookie": f"{SESSION_COOKIE}={sid}; {self._cookie_attrs()}"} if new else None
         return self._send(
             200,
             {
@@ -874,6 +1632,10 @@ class Handler(BaseHTTPRequestHandler):
                 "graphs": graphs,
                 "graph": graph,
                 "server_version": self._server_version(conn),
+                "user": cfg["user"],
+                "host": cfg["host"],
+                "port": cfg["port"],
+                "database": cfg["database"],
             },
             extra=extra,
         )
@@ -912,8 +1674,7 @@ class Handler(BaseHTTPRequestHandler):
         with LOCK:
             AUTH_SESSIONS[sid] = {"user": username, "expires": _now() + SESSION_TTL}
         extra = {
-            "Set-Cookie": f"{AUTH_COOKIE}={sid}; Path=/; HttpOnly; "
-            f"SameSite=Lax; Max-Age={SESSION_TTL}"
+            "Set-Cookie": f"{AUTH_COOKIE}={sid}; {self._cookie_attrs()}; Max-Age={SESSION_TTL}"
         }
         return self._send(200, {"ok": True, "user": username}, extra=extra)
 
@@ -927,7 +1688,7 @@ class Handler(BaseHTTPRequestHandler):
             sess = SESSIONS.pop(db_sid, None)
         if sess:
             sess.close()
-        expire = "Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+        expire = f"{self._cookie_attrs()}; Max-Age=0"
         return self._send(
             200,
             {"ok": True},
@@ -981,28 +1742,26 @@ class Handler(BaseHTTPRequestHandler):
         return prof, _vault_password(prof)
 
     def _connection_sub(self, action, name):
-        """POST /api/connections/<name>/test and /connect (profile-scoped)."""
+        """POST /api/connections/<name>/test and /connect (profile-scoped).
+
+        DAT-525 credential audit fix: one-click connect now connects
+        server-side from the vault profile — the stored password never
+        returns to the browser (no credential in responses).
+        """
         prof, pw = self._connection_profile(name)
         if prof is None:
             return self._send(404, {"error": "no such saved server"})
         if action == "test":
             return self._connection_test(dict(prof, password=pw), name=name)
-        # one-click connect: hand the config (password included) to the UI for
-        # this request only — it is never cached client-side or logged.
-        return self._send(
-            200,
+        return self._connect_core(
             {
-                "ok": True,
-                "name": name,
-                "config": {
-                    "host": prof["host"],
-                    "port": prof["port"],
-                    "database": prof["database"],
-                    "user": prof["user"],
-                    "graph": prof["graph"],
-                    "password": pw,
-                },
-            },
+                "host": prof["host"],
+                "port": prof["port"],
+                "database": prof["database"],
+                "user": prof["user"],
+                "graph": prof["graph"],
+                "password": pw,
+            }
         )
 
     def _connection_test(self, cfg, name=None):
@@ -1035,8 +1794,21 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         path = urlparse(self.path).path
+        if self.headers.get("Transfer-Encoding"):
+            # DAT-525 r2 (B3): BaseHTTPRequestHandler never de-chunks; a
+            # chunked body would desync the connection framing.
+            return self._send(400, {"error": "Transfer-Encoding requests are not supported"})
+        ok, retry = self._rate_check()
+        if not ok:
+            return self._send(
+                429,
+                {"error": "rate limit exceeded"},
+                extra={"Retry-After": str(retry)},
+            )
         if not self._authed():
             return self._send(401, {"error": "unauthorized"})
+        if not self._csrf_ok():
+            return self._send(403, {"error": "missing or bad CSRF token"})
         m = VAULT_DEL_RE.match(path)
         if not m:
             return self._send(404, {"error": "not found"})
@@ -1100,6 +1872,8 @@ class Handler(BaseHTTPRequestHandler):
         graph = (body.get("graph") or (sess.cfg or {}).get("graph") or "").strip()
         if not text:
             raise ValueError("empty query")
+        if QUERY_ALLOWLIST_RE is not None and not QUERY_ALLOWLIST_RE.match(text):
+            raise ValueError("query does not match the configured query allowlist")
         if graph and not IDENT.match(graph):
             raise ValueError("invalid graph name")
         t0 = time.time()
@@ -1113,14 +1887,14 @@ class Handler(BaseHTTPRequestHandler):
             row_limit = caps.sql_row_cap(sql)
         else:
             names, cypher_text, row_limit = capped_cypher(text)
+            _cypher_func_guard(cypher_text)  # DAT-525 r3: side-effect funcs in RETURN
             cols = ", ".join(f"{n} agtype" for n in names)
-            sql = f"SELECT * FROM cypher('{graph}', $${cypher_text}$$) AS ({cols})"
+            tag = _dollar_tag(cypher_text)
+            sql = f"SELECT * FROM cypher('{graph}', {tag}{cypher_text}{tag}) AS ({cols})"
+        _query_guard(sql)  # DAT-525 r2: guard the FINAL SQL, after cypher wrapping
 
         def fn(conn):
-            cur = conn.cursor()
-            cur.execute(sql)
-            desc = [d[0] for d in cur.description] if cur.description else []
-            return desc, cur.fetchall()
+            return run_readonly_query(conn, sql)
 
         with sess.lock:
             out = _retry_operational(sess, fn)
@@ -1305,7 +2079,18 @@ def main():
         flush=True,
     )
     if not USERS_FILE:
-        print("auth: no AGEV_USERS_FILE set — nobody can log in", flush=True)
+        if AUTH_ENABLED:
+            print(
+                "auth: AGEV_AUTH_ENABLED=1 without AGEV_USERS_FILE — login fails closed "
+                "(nobody can log in)",
+                flush=True,
+            )
+        else:
+            print(
+                "auth: OPEN MODE — no AGEV_USERS_FILE: anyone who can reach this port uses "
+                "the viewer without login; set AGEV_USERS_FILE to require login",
+                flush=True,
+            )
     else:
         try:
             print(f"auth: {len(load_users(USERS_FILE))} user(s) from {USERS_FILE}", flush=True)

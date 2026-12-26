@@ -36,10 +36,14 @@
   "use strict";
   var form=document.getElementById("login"), err=document.getElementById("err"),
       btn=form.querySelector("button");
+  function csrfToken(){
+    var m=document.cookie.match(/(?:^|;\s*)agev_csrf=([^;]+)/);
+    return m ? decodeURIComponent(m[1]) : "";
+  }
   form.addEventListener("submit", function(ev){
     ev.preventDefault();
     btn.disabled=true; err.textContent="";
-    fetch("/api/login",{method:"POST",headers:{"Content-Type":"application/json"},
+    fetch("/api/login",{method:"POST",headers:{"Content-Type":"application/json","X-CSRF-Token":csrfToken()},
       body:JSON.stringify({username:document.getElementById("username").value,
                            password:document.getElementById("password").value})})
     .then(function(r){ return r.json().then(function(j){ return {status:r.status, j:j}; }); })

@@ -39,14 +39,16 @@ AUTH_SID = "authsid"
 
 
 class _AuthCookieHeaders:
-    """Headers carrying the DAT-622 login cookie (agev_auth)."""
+    """Headers carrying the DAT-622 login cookie + DAT-525 CSRF pair."""
 
     def __init__(self, sid):
         self._sid = sid
 
     def get(self, name, default=None):
         if name == "Cookie":
-            return f"agev_auth={self._sid}"
+            return f"agev_auth={self._sid}; agev_csrf=tok"
+        if name == "X-CSRF-Token":
+            return "tok"  # DAT-525: must match the agev_csrf cookie above
         return None
 
 
@@ -292,19 +294,25 @@ class TestConnectionEndpoints(VaultTestCase):
             h.do_POST()
             self.assertEqual(h.sent[0][0], 404)
 
-    def test_connect_returns_config_with_transient_password(self):
+    def test_connect_connects_server_side_without_password_in_response(self):
+        """DAT-525 credential audit: one-click connect connects server-side —
+        the stored password never appears in the response."""
         with vault_env():
             _auth_handler(body=dict(PROFILE)).do_POST()
             h = _auth_handler(path="/api/connections/prod-age/connect")
-            h.do_POST()
+            with mock.patch.object(app, "connect_db", side_effect=lambda cfg: _FakeTestConn()):
+                h.do_POST()
             code, body = h.sent[0]
             self.assertEqual(code, 200)
-            cfg = body["config"]
+            self.assertNotIn("config", body)
+            self.assertNotIn("password", body)
+            self.assertNotIn(b"hunter2", str(body).encode())
             self.assertEqual(
-                (cfg["host"], cfg["port"], cfg["database"], cfg["user"], cfg["password"]),
-                ("10.0.0.7", 5433, "datasets", "graphro", "hunter2"),
+                (body["host"], body["port"], body["database"], body["user"]),
+                ("10.0.0.7", 5433, "datasets", "graphro"),
             )
-            # but the list endpoint never hands it out
+            self.assertEqual(body["graphs"], ["g1", "g2"])
+            # and the list endpoint never hands it out either
             h2 = _auth_handler()
             h2.do_GET()
             self.assertNotIn("password", h2.sent[0][1]["connections"][0])
@@ -365,9 +373,12 @@ class TestSharedNamespace(VaultTestCase):
                     self.assertEqual(len(conns), 1)
                     self.assertEqual(conns[0]["name"], "prod-age")
                     h2 = _auth_handler(user=user, path="/api/connections/prod-age/connect")
-                    h2.do_POST()
+                    with mock.patch.object(
+                        app, "connect_db", side_effect=lambda cfg: _FakeTestConn()
+                    ):
+                        h2.do_POST()
                     self.assertEqual(h2.sent[0][0], 200)
-                    self.assertEqual(h2.sent[0][1]["config"]["password"], "hunter2")
+                    self.assertNotIn("hunter2", json.dumps(h2.sent[0][1]))
 
     def test_saved_profile_is_reachable_regardless_of_user_value(self):
         with vault_env():
@@ -393,7 +404,10 @@ class TestFrontendSavedServers(unittest.TestCase):
     def test_one_click_connect_wiring(self):
         self.assertIn("/connect", self.tpl)
         self.assertIn("oneClickConnect", self.tpl)
-        self.assertIn("connect(false)", self.tpl)
+        # DAT-525: one-click connects server-side; the shared onConnected
+        # handler renders the response (no password in it to fill forms with)
+        self.assertIn("onConnected(j", self.tpl)
+        self.assertNotIn("j.config", self.tpl)
 
     def test_save_dialog_with_test_button_and_password_checkbox(self):
         self.assertIn('id="conn-dialog"', self.tpl)

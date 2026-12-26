@@ -48,7 +48,9 @@ def clamp_cypher_limit_tail(tail):
         if re.fullmatch(r"LIMIT", str(tail[i]), re.I):
             idx = i
     if idx is None:
-        return list(tail) + ["LIMIT", " %d" % DEFAULT_ROW_LIMIT], DEFAULT_ROW_LIMIT
+        # " LIMIT": the leading space is required — _assemble concatenates the
+        # segments directly, and without it `RETURN n` becomes `RETURN nLIMIT 200`.
+        return list(tail) + [" LIMIT", " %d" % DEFAULT_ROW_LIMIT], DEFAULT_ROW_LIMIT
     m = _LIMIT_NUM.match(str(tail[idx + 1]))
     n = int(m.group(1)) if m else DEFAULT_ROW_LIMIT
     if n <= MAX_ROW_LIMIT:
