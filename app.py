@@ -10,6 +10,7 @@ import json
 import os
 import re
 import secrets
+import ssl
 import threading
 import time
 import urllib.request
@@ -47,6 +48,33 @@ SESSION_TTL = int(os.environ.get("AGEV_SESSION_TTL", "28800"))  # 8h
 LOGIN_MAX_FAILS = 5
 LOGIN_BACKOFF_BASE = 30  # seconds; first lockout window, doubles per extra failure
 LOGIN_BACKOFF_CAP = 900  # seconds
+
+
+class _BodyTooLarge(Exception):
+    """Request body above MAX_BODY (DAT-525) — answered 413, body never read."""
+
+
+# --- request hardening (DAT-525) ---------------------------------------------
+# CSRF: double-submit token. The cookie is issued on the entry GETs (/, /login),
+# read by the frontend (not HttpOnly) and echoed in the X-CSRF-Token header of
+# every state-changing request. SameSite=Lax already blocks cross-site POST
+# cookies in modern browsers; this token is the defence for the clients that
+# don't honour it.
+CSRF_COOKIE = "agev_csrf"
+# Per-IP fixed-window limiter on state-changing requests (POST/DELETE).
+RATE_LIMIT = int(os.environ.get("AGEV_RATE_LIMIT", "120"))  # requests per window
+RATE_WINDOW = 60.0  # seconds
+RATE_BUCKETS = {}  # ip -> [window_start, count]
+# Request-body cap: /api/query etc. parse JSON bodies; reject oversized ones
+# before reading the socket.
+MAX_BODY = int(os.environ.get("AGEV_MAX_BODY", str(1 << 20)))  # 1 MiB
+# Optional query allowlist hook (DAT-525): when AGEV_QUERY_ALLOWLIST is set,
+# its regex must match the submitted query or the query is rejected before it
+# reaches the database. Unset (default): everything passes the read-only guard.
+QUERY_ALLOWLIST_RE = None
+_qa = os.environ.get("AGEV_QUERY_ALLOWLIST", "").strip()
+if _qa:
+    QUERY_ALLOWLIST_RE = re.compile(_qa)
 
 SERVER_CONN = {
     "host": os.environ.get("AGEV_HOST", ""),
@@ -493,6 +521,125 @@ def capped_cypher(cypher):
     return names, _assemble(head, tail, alias_map), limit
 
 
+# --- read-only query mode (DAT-525) ------------------------------------------
+# Three layers keep /api/query from writing:
+#   1. the connection itself: connect_db sets default_transaction_read_only=on,
+#      so every transaction on this session — including one an attacker
+#      starts after smuggling past the wrapper — is read-only at the server;
+#   2. run_readonly_query wraps every submitted query in BEGIN READ ONLY ...
+#      ROLLBACK, so multi-statement strings run inside one read-only tx;
+#   3. _query_guard rejects the words that could otherwise escape that tx
+#      (COMMIT/ROLLBACK/ABORT/END end it; SET default_transaction_read_only
+#      or set_config would flip the session default for a later transaction;
+#      COPY ... TO PROGRAM/FILE and lo_import/lo_export are side effects a
+#      read-only transaction still permits).
+FORBIDDEN_QWORDS = frozenset(
+    {
+        "COMMIT",
+        "ROLLBACK",
+        "ABORT",
+        "END",
+        "SET_CONFIG",
+        "DEFAULT_TRANSACTION_READ_ONLY",
+        "COPY",
+        "PROGRAM",
+        "LO_IMPORT",
+        "LO_EXPORT",
+    }
+)
+
+
+def _sql_words(text):
+    """[(word, at_stmt_start)] for words outside string literals and comments.
+
+    Skips '...' / "..." / `...` (doubled-quote escapes honoured),
+    $tag$...$tag$ dollar-quoted spans, -- line comments and /* */ block
+    comments, so the word COMMIT inside 'please commit' or /* commit */ is
+    never seen.  Block comments are scanned non-nested: a comment word can
+    only ever be *hidden* from the guard by comment nesting, which PostgreSQL
+    then refuses to execute anyway (it errors on the leftover comment close).
+    """
+    out = []
+    i, n = 0, len(text)
+    stmt_start = True
+    while i < n:
+        ch = text[i]
+        if ch in "'\"`":
+            j = i + 1
+            while j < n:
+                if text[j] == ch:
+                    if j + 1 < n and text[j + 1] == ch:  # doubled-quote escape
+                        j += 2
+                        continue
+                    break
+                j += 1
+            i = j + 1
+            stmt_start = False
+            continue
+        m = re.match(r"\$[A-Za-z_][A-Za-z0-9_]*\$|\$\$", text[i:])
+        if m:
+            tag = m.group(0)
+            end = text.find(tag, i + len(tag))
+            i = n if end < 0 else end + len(tag)
+            stmt_start = False
+            continue
+        if ch == "-" and text[i : i + 2] == "--":
+            nl = text.find("\n", i)
+            i = n if nl < 0 else nl + 1
+            continue
+        if ch == "/" and text[i : i + 2] == "/*":
+            close = text.find("*/", i + 2)
+            i = n if close < 0 else close + 2
+            continue
+        wm = re.match(r"[A-Za-z_][A-Za-z0-9_]*", text[i:])
+        if wm:
+            out.append((wm.group(0), stmt_start))
+            stmt_start = False
+            i += len(wm.group(0))
+            continue
+        if ch == ";":
+            stmt_start = True
+        i += 1
+    return out
+
+
+def _query_guard(text):
+    """Layer 3: reject transaction-control and server-side-effect words.
+
+    END is only transaction control as a statement-initial word (SQL
+    `COMMIT`'s synonym); as `end(n)` (AGE edge-endpoint function) or the tail
+    of a CASE expression it is legitimate.
+    """
+    for word, stmt_start in _sql_words(text):
+        w = word.upper()
+        if w == "END" and not stmt_start:
+            continue
+        if w in FORBIDDEN_QWORDS:
+            raise ValueError(f"read-only mode: {word} is not allowed in queries")
+
+
+def run_readonly_query(conn, sql):
+    """Layer 2: run one submitted query inside BEGIN READ ONLY ... ROLLBACK.
+
+    A multi-statement string therefore executes entirely inside one read-only
+    transaction; with layer 1 (default_transaction_read_only=on) even a
+    statement that somehow ended the transaction could only start another
+    read-only one, so no write is possible.
+    """
+    cur = conn.cursor()
+    cur.execute("BEGIN READ ONLY")
+    try:
+        cur.execute(sql)
+        desc = [d[0] for d in cur.description] if cur.description else []
+        rows = cur.fetchall()
+    finally:
+        try:
+            cur.execute("ROLLBACK")
+        except Exception:
+            pass
+    return desc, rows
+
+
 # --- login / session auth (DAT-622) -----------------------------------------
 
 
@@ -600,6 +747,7 @@ def connect_db(cfg):
     cur = conn.cursor()
     cur.execute("LOAD 'age'")
     cur.execute('SET search_path = ag_catalog, "$user", public')
+    cur.execute("SET default_transaction_read_only = on")  # DAT-525: read-only viewer session
     return conn
 
 
@@ -608,6 +756,8 @@ class Session:
         self.conn = None
         self.cfg = None
         self.lock = threading.Lock()
+        self.auth_sid = None  # owning login session id (DAT-525 reap linkage)
+        self.last_used = _now()  # DAT-525: idle-reap stamp
 
     def ensure_conn(self):
         """Return a live connection, reconnecting from the stored config if dead.
@@ -633,6 +783,31 @@ class Session:
             except Exception:
                 pass
             self.conn = None
+
+
+def _reap():
+    """Close DB sessions whose login session is gone or idle past TTL (DAT-525).
+
+    Lazy reaper: runs under LOCK on every _authed() call, so expired login
+    sessions are pruned and their DB connections explicitly closed at the
+    next request.  SESSIONS records without last_used/auth_sid (i.e. the
+    bare-handler test fakes) are left alone.
+    """
+    now = _now()
+    with LOCK:
+        for sid, entry in list(AUTH_SESSIONS.items()):
+            if now >= entry["expires"]:
+                AUTH_SESSIONS.pop(sid, None)
+        for sid, sess in list(SESSIONS.items()):
+            auth = getattr(sess, "auth_sid", None)
+            if AUTH_ENABLED and auth and auth not in AUTH_SESSIONS:
+                SESSIONS.pop(sid, None)
+                sess.close()
+                continue
+            lu = getattr(sess, "last_used", None)
+            if lu is not None and now - lu > SESSION_TTL:
+                SESSIONS.pop(sid, None)
+                sess.close()
 
 
 def _retry_operational(sess, fn):
@@ -675,6 +850,17 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
         items = extra.items() if isinstance(extra, dict) else (extra or [])
+        if (
+            self.command == "GET"
+            and urlparse(self.path).path in ("/", "/index.html", "/login")
+            and not self._cookie(CSRF_COOKIE)
+        ):
+            items = list(items) + [
+                (
+                    "Set-Cookie",
+                    f"{CSRF_COOKIE}={secrets.token_urlsafe(18)}; {self._cookie_attrs(httponly=False)}",
+                )
+            ]
         for k, v in items:
             self.send_header(k, v)
         self.end_headers()
@@ -691,6 +877,45 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return c[name].value if name in c else None
 
+    # ---------- DAT-525 request hardening ----------
+    def _cookie_attrs(self, httponly=True):
+        attrs = "Path=/; HttpOnly; SameSite=Lax"
+        if not httponly:
+            attrs = "Path=/; SameSite=Lax"
+        if self._is_tls():
+            attrs += "; Secure"
+        return attrs
+
+    def _is_tls(self):
+        conn = getattr(self, "connection", None)
+        if isinstance(conn, ssl.SSLSocket):
+            return True
+        return (self.headers.get("X-Forwarded-Proto") or "").strip().lower() == "https"
+
+    def _csrf_ok(self):
+        tok = str(self.headers.get("X-CSRF-Token") or "")
+        return bool(tok) and secrets.compare_digest(tok, str(self._cookie(CSRF_COOKIE) or ""))
+
+    def _auth_sid(self):
+        return (self._authed() or (None,))[0]
+
+    def _rate_check(self):
+        ip = (getattr(self, "client_address", None) or ("no-peer",))[0]
+        now = _now()
+        with LOCK:
+            start, n = RATE_BUCKETS.get(ip, (now, 0))
+            if now - start >= RATE_WINDOW:
+                start, n = now, 0
+            n += 1
+            RATE_BUCKETS[ip] = (start, n)
+            if len(RATE_BUCKETS) > 4096:
+                cutoff = now - RATE_WINDOW
+                for k in [k for k, (s, _) in RATE_BUCKETS.items() if s < cutoff]:
+                    RATE_BUCKETS.pop(k, None)
+            if n > RATE_LIMIT:
+                return False, int(start + RATE_WINDOW - now) + 1
+            return True, 0
+
     def _cookie_sid(self):
         return self._cookie(SESSION_COOKIE), None
 
@@ -703,6 +928,7 @@ class Handler(BaseHTTPRequestHandler):
         Open mode (AUTH_ENABLED False): an anonymous session — every route
         serves without login.
         """
+        _reap()
         if not AUTH_ENABLED:
             return "anon", {"user": "anon", "expires": float("inf")}
         sid = self._cookie(AUTH_COOKIE)
@@ -725,6 +951,7 @@ class Handler(BaseHTTPRequestHandler):
         sid, _ = self._cookie_sid()
         with LOCK:
             if sid and sid in SESSIONS:
+                SESSIONS[sid].last_used = _now()  # DAT-525: idle-reap stamp
                 return sid, SESSIONS[sid], False
         if not create:
             return None, None, False
@@ -736,6 +963,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _body(self):
         n = int(self.headers.get("Content-Length") or 0)
+        if n > MAX_BODY:
+            raise _BodyTooLarge()
         if not n:
             return {}
         return json.loads(self.rfile.read(n).decode("utf-8", "replace"))
@@ -800,12 +1029,21 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urlparse(self.path).path
         try:
+            ok, retry = self._rate_check()
+            if not ok:
+                return self._send(
+                    429,
+                    {"error": "rate limit exceeded"},
+                    extra={"Retry-After": str(retry)},
+                )
             if path == "/api/login" and not AUTH_ENABLED:
                 return self._send(400, {"error": "authentication disabled (open mode)"})
             if path == "/api/login":
                 return self._login(self._body())
             if not self._authed():
                 return self._send(401, {"error": "unauthorized"})
+            if not self._csrf_ok():
+                return self._send(403, {"error": "missing or bad CSRF token"})
             if path == "/api/connect":
                 return self._connect(self._body())
             if path == "/api/connections":
@@ -834,6 +1072,8 @@ class Handler(BaseHTTPRequestHandler):
                 with LOCK:
                     SESSIONS.pop(sid, None)
                 return self._send(200, {"ok": True})
+        except _BodyTooLarge:
+            return self._send(413, {"error": f"request body exceeds {MAX_BODY} bytes"})
         except psycopg2.Error as e:
             msg = str(e).strip().splitlines()[0] if str(e).strip() else "database error"
             return self._send(400, {"error": msg})
@@ -854,19 +1094,27 @@ class Handler(BaseHTTPRequestHandler):
             cfg = dict(SERVER_CONN, graph=cfg["graph"] or SERVER_CONN["graph"])
         if not cfg["host"] or not cfg["user"]:
             raise ValueError("host and user are required")
+        return self._connect_core(cfg)
+
+    def _connect_core(self, cfg):
+        """Shared connect machinery for manual connect and vault one-click.
+
+        DAT-525 credential audit fix: the one-click endpoint now connects
+        server-side from the vault profile — the stored password is never
+        returned to the browser.  The response carries non-secret connection
+        info instead, and the DB session records its owning login session for
+        the session reaper.
+        """
         conn = connect_db(cfg)
         sid, sess, new = self._session()
         with sess.lock:
             sess.close()
             sess.conn, sess.cfg = conn, cfg
+        sess.auth_sid = self._auth_sid()
         graphs = [r[0] for r in self._fetch_all(conn, "SELECT name FROM ag_catalog.ag_graph")]
         graph = cfg["graph"] if cfg["graph"] in graphs else (graphs[0] if graphs else "")
         sess.cfg["graph"] = graph
-        extra = (
-            {"Set-Cookie": f"{SESSION_COOKIE}={sid}; Path=/; HttpOnly; SameSite=Lax"}
-            if new
-            else None
-        )
+        extra = {"Set-Cookie": f"{SESSION_COOKIE}={sid}; {self._cookie_attrs()}"} if new else None
         return self._send(
             200,
             {
@@ -874,6 +1122,10 @@ class Handler(BaseHTTPRequestHandler):
                 "graphs": graphs,
                 "graph": graph,
                 "server_version": self._server_version(conn),
+                "user": cfg["user"],
+                "host": cfg["host"],
+                "port": cfg["port"],
+                "database": cfg["database"],
             },
             extra=extra,
         )
@@ -912,8 +1164,7 @@ class Handler(BaseHTTPRequestHandler):
         with LOCK:
             AUTH_SESSIONS[sid] = {"user": username, "expires": _now() + SESSION_TTL}
         extra = {
-            "Set-Cookie": f"{AUTH_COOKIE}={sid}; Path=/; HttpOnly; "
-            f"SameSite=Lax; Max-Age={SESSION_TTL}"
+            "Set-Cookie": f"{AUTH_COOKIE}={sid}; {self._cookie_attrs()}; Max-Age={SESSION_TTL}"
         }
         return self._send(200, {"ok": True, "user": username}, extra=extra)
 
@@ -927,7 +1178,7 @@ class Handler(BaseHTTPRequestHandler):
             sess = SESSIONS.pop(db_sid, None)
         if sess:
             sess.close()
-        expire = "Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+        expire = f"{self._cookie_attrs()}; Max-Age=0"
         return self._send(
             200,
             {"ok": True},
@@ -981,28 +1232,26 @@ class Handler(BaseHTTPRequestHandler):
         return prof, _vault_password(prof)
 
     def _connection_sub(self, action, name):
-        """POST /api/connections/<name>/test and /connect (profile-scoped)."""
+        """POST /api/connections/<name>/test and /connect (profile-scoped).
+
+        DAT-525 credential audit fix: one-click connect now connects
+        server-side from the vault profile — the stored password never
+        returns to the browser (no credential in responses).
+        """
         prof, pw = self._connection_profile(name)
         if prof is None:
             return self._send(404, {"error": "no such saved server"})
         if action == "test":
             return self._connection_test(dict(prof, password=pw), name=name)
-        # one-click connect: hand the config (password included) to the UI for
-        # this request only — it is never cached client-side or logged.
-        return self._send(
-            200,
+        return self._connect_core(
             {
-                "ok": True,
-                "name": name,
-                "config": {
-                    "host": prof["host"],
-                    "port": prof["port"],
-                    "database": prof["database"],
-                    "user": prof["user"],
-                    "graph": prof["graph"],
-                    "password": pw,
-                },
-            },
+                "host": prof["host"],
+                "port": prof["port"],
+                "database": prof["database"],
+                "user": prof["user"],
+                "graph": prof["graph"],
+                "password": pw,
+            }
         )
 
     def _connection_test(self, cfg, name=None):
@@ -1035,8 +1284,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         path = urlparse(self.path).path
+        ok, retry = self._rate_check()
+        if not ok:
+            return self._send(
+                429,
+                {"error": "rate limit exceeded"},
+                extra={"Retry-After": str(retry)},
+            )
         if not self._authed():
             return self._send(401, {"error": "unauthorized"})
+        if not self._csrf_ok():
+            return self._send(403, {"error": "missing or bad CSRF token"})
         m = VAULT_DEL_RE.match(path)
         if not m:
             return self._send(404, {"error": "not found"})
@@ -1100,6 +1358,9 @@ class Handler(BaseHTTPRequestHandler):
         graph = (body.get("graph") or (sess.cfg or {}).get("graph") or "").strip()
         if not text:
             raise ValueError("empty query")
+        _query_guard(text)  # DAT-525: transaction-control words rejected before any DB access
+        if QUERY_ALLOWLIST_RE is not None and not QUERY_ALLOWLIST_RE.match(text):
+            raise ValueError("query does not match the configured query allowlist")
         if graph and not IDENT.match(graph):
             raise ValueError("invalid graph name")
         t0 = time.time()
@@ -1117,10 +1378,7 @@ class Handler(BaseHTTPRequestHandler):
             sql = f"SELECT * FROM cypher('{graph}', $${cypher_text}$$) AS ({cols})"
 
         def fn(conn):
-            cur = conn.cursor()
-            cur.execute(sql)
-            desc = [d[0] for d in cur.description] if cur.description else []
-            return desc, cur.fetchall()
+            return run_readonly_query(conn, sql)
 
         with sess.lock:
             out = _retry_operational(sess, fn)
@@ -1305,7 +1563,18 @@ def main():
         flush=True,
     )
     if not USERS_FILE:
-        print("auth: no AGEV_USERS_FILE set — nobody can log in", flush=True)
+        if AUTH_ENABLED:
+            print(
+                "auth: AGEV_AUTH_ENABLED=1 without AGEV_USERS_FILE — login fails closed "
+                "(nobody can log in)",
+                flush=True,
+            )
+        else:
+            print(
+                "auth: OPEN MODE — no AGEV_USERS_FILE: anyone who can reach this port uses "
+                "the viewer without login; set AGEV_USERS_FILE to require login",
+                flush=True,
+            )
     else:
         try:
             print(f"auth: {len(load_users(USERS_FILE))} user(s) from {USERS_FILE}", flush=True)

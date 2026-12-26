@@ -414,8 +414,12 @@ function rO(g,t,A,e){if("a"===A&&!e)throw new TypeError("Private accessor was de
   function connFail(msg){ setErr(msg, "err"); status("connection failed — " + msg, "err"); }
   function queryFail(msg){ setErr(msg, "warn"); }  // query failed but the connection is alive: keep it green
 
+  function csrfToken(){
+    var m=document.cookie.match(/(?:^|;\s*)agev_csrf=([^;]+)/);
+    return m ? decodeURIComponent(m[1]) : "";
+  }
   function post(path, body){
-    return fetch(path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body||{})})
+    return fetch(path,{method:"POST",headers:{"Content-Type":"application/json","X-CSRF-Token":csrfToken()},body:JSON.stringify(body||{})})
       .then(function(r){
         if(r.status===401){ window.location.href="/"; return new Promise(function(){}); }  // login session gone: bounce to the login page
         return r.json().then(function(j){ if(!r.ok) throw new Error(j.error||("HTTP "+r.status)); return j; });
@@ -423,7 +427,7 @@ function rO(g,t,A,e){if("a"===A&&!e)throw new TypeError("Private accessor was de
   }
 
   function del(path){
-    return fetch(path,{method:"DELETE"})
+    return fetch(path,{method:"DELETE",headers:{"X-CSRF-Token":csrfToken()}})
       .then(function(r){
         if(r.status===401){ window.location.href="/"; return new Promise(function(){}); }
         return r.json().then(function(j){ if(!r.ok) throw new Error(j.error||("HTTP "+r.status)); return j; });
@@ -436,40 +440,42 @@ function rO(g,t,A,e){if("a"===A&&!e)throw new TypeError("Private accessor was de
                database:$("c-db").value.trim(), user:$("c-user").value.trim(),
                password:$("c-pw").value, graph:$("c-graph").value, use_server:!!useServer};
     status("connecting…", "busy");
-    post("/api/connect", cfg).then(function(j){
-      state.connected = true;
-      state.graph = j.graph || "";
-      var sel = $("c-graph"); sel.innerHTML = "";
-      (j.graphs||[]).forEach(function(g){
-        var o=document.createElement("option"); o.value=g; o.textContent=g;
-        if(g===j.graph) o.selected=true; sel.appendChild(o);
-      });
-      // DAT-527: a restored snapshot may pin a specific graph — select it
-      // ahead of the automatic first run.
-      if(state.pendingGraph){
-        for(var pi=0;pi<sel.options.length;pi++){
-          if(sel.options[pi].value===state.pendingGraph){ sel.value=state.pendingGraph; state.graph=state.pendingGraph; break; }
-        }
-        state.pendingGraph="";
-      }
-      var mv = j.server_version || {};
-      var sv = state.serverCfg || {};
-      var hst = cfg.host || sv.host || "?";
-      var prt = cfg.port || sv.port || 5432;
-      var dbs = cfg.database || sv.database || "?";
-      state.connLabel = hst + ":" + prt + " / " + dbs;
-      status("\u25cf Connected to " + state.connLabel +
-             "  \u00b7  user " + (cfg.user || sv.user || "?") +
-             "  \u00b7  graph " + (j.graph || "\u2014") +
-             "  \u00b7  " + (j.graphs||[]).length + " graphs" +
-             (mv.age ? ("  \u00b7  AGE " + mv.age) : ""), "ok");
-      setErr("", "");
-      state.user = cfg.user || sv.user || "";
-      loadSavedColours();
-      run();
-    }).catch(function(e){ connFail(e.message); });
+    post("/api/connect", cfg).then(function(j){ onConnected(j, cfg); })
+      .catch(function(e){ connFail(e.message); });
   }
 
+  function onConnected(j, cfg){
+    state.connected = true;
+    state.graph = j.graph || "";
+    var sel = $("c-graph"); sel.innerHTML = "";
+    (j.graphs||[]).forEach(function(g){
+      var o=document.createElement("option"); o.value=g; o.textContent=g;
+      if(g===j.graph) o.selected=true; sel.appendChild(o);
+    });
+    // DAT-527: a restored snapshot may pin a specific graph — select it
+    // ahead of the automatic first run.
+    if(state.pendingGraph){
+      for(var pi=0;pi<sel.options.length;pi++){
+        if(sel.options[pi].value===state.pendingGraph){ sel.value=state.pendingGraph; state.graph=state.pendingGraph; break; }
+      }
+      state.pendingGraph="";
+    }
+    var mv = j.server_version || {};
+    var sv = state.serverCfg || {};
+    var hst = (cfg && cfg.host) || j.host || sv.host || "?";
+    var prt = (cfg && cfg.port) || j.port || 5432;
+    var dbs = (cfg && cfg.database) || j.database || sv.database || "?";
+    state.connLabel = hst + ":" + prt + " / " + dbs;
+    status("● Connected to " + state.connLabel +
+           "  ·  user " + ((cfg && cfg.user) || j.user || sv.user || "?") +
+           "  ·  graph " + (j.graph || "—") +
+           "  ·  " + (j.graphs||[]).length + " graphs" +
+           (mv.age ? ("  ·  AGE " + mv.age) : ""), "ok");
+    setErr("", "");
+    state.user = (cfg && cfg.user) || j.user || sv.user || "";
+    loadSavedColours();
+    run();
+  }
   function run(){
     clearErr();
     var q = $("query").value.trim(); if(!q) return;
@@ -547,9 +553,8 @@ function rO(g,t,A,e){if("a"===A&&!e)throw new TypeError("Private accessor was de
   // --- saved servers (DAT-623) ---------------------------------------------
   // pgAdmin-style sidebar: server profiles stored server-side in an encrypted
   // vault (one shared list — AGEViz is open access).  Click a server = one-
-  // click connect (the password travels in the /connect response and is used
-  // for this request only — it is never written to localStorage or anywhere
-  // else client-side).
+  // click connect (DAT-525: the server performs the connect from the vault
+  // profile — the stored password never travels to the browser).
   var saved = {list: [], editing: null};   // editing = name currently in the dialog
 
   function loadConnections(){
@@ -669,9 +674,11 @@ function rO(g,t,A,e){if("a"===A&&!e)throw new TypeError("Private accessor was de
   function oneClickConnect(name){
     clearErr();
     status("connecting to " + name + "…", "busy");
+    // DAT-525: the server connects from the vault profile — the stored
+    // password never returns to the browser (j has host/port/db/user only).
     post("/api/connections/" + encodeURIComponent(name) + "/connect").then(function(j){
-      fillConnInputs(j.config);
-      connect(false);
+      fillConnInputs({host:j.host, port:j.port, database:j.database, user:j.user, graph:j.graph});
+      onConnected(j, {host:j.host, port:j.port, database:j.database, user:j.user});
     }).catch(function(e){ connFail(e.message); });
   }
 

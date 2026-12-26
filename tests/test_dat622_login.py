@@ -47,6 +47,9 @@ class _Headers:
     def get(self, name, default=None):
         if name == "Cookie":
             return self.cookie if self.cookie else default
+        if name == "X-CSRF-Token":
+            # DAT-525: token matching the agev_csrf cookie the helper always sends
+            return "tok" if self.cookie and "agev_csrf=tok" in self.cookie else default
         return default
 
 
@@ -353,7 +356,7 @@ class TestLogout(_AuthEnv):
 
     def test_logout_invalidates_session_server_side(self):
         auth_sid, _, _ = self._login_and_seed_db_session()
-        cookie = f"agev_auth={auth_sid}; agev_sid=db-sid-123"
+        cookie = f"agev_auth={auth_sid}; agev_sid=db-sid-123; agev_csrf=tok"
         h = _handler("/api/logout", cookie=cookie, body={})
         h.do_POST()
         self.assertEqual(h.sent[0]["code"], 200)
@@ -369,7 +372,7 @@ class TestLogout(_AuthEnv):
 
     def test_logout_clears_both_cookies_and_closes_db_session(self):
         auth_sid, _, db = self._login_and_seed_db_session()
-        cookie = f"agev_auth={auth_sid}; agev_sid=db-sid-123"
+        cookie = f"agev_auth={auth_sid}; agev_sid=db-sid-123; agev_csrf=tok"
         h = _handler("/api/logout", cookie=cookie, body={})
         h.do_POST()
         cookies = [v for v in h.sent[0]["extra"] if v[0] == "Set-Cookie"]
