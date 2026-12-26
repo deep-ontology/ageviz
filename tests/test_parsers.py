@@ -119,6 +119,84 @@ class TestSplitTopLevel(unittest.TestCase):
     def test_nested_brackets(self):
         self.assertEqual(split_top_level("a, b[1,2], c"), ["a", "b[1,2]", "c"])
 
+    def test_nested_all_bracket_kinds(self):
+        self.assertEqual(
+            split_top_level("f(a,(b,c)), [[1,2],[3]], {'k': 'v'}"),
+            ["f(a,(b,c))", "[[1,2],[3]]", "{'k': 'v'}"],
+        )
+
+    def test_double_quoted_comma_is_not_a_separator(self):
+        self.assertEqual(split_top_level('"x,y" AS s, n'), ['"x,y" AS s', "n"])
+
+    def test_backtick_quoted_comma_is_not_a_separator(self):
+        self.assertEqual(split_top_level("`x,y` AS s, n"), ["`x,y` AS s", "n"])
+
+
+class TestParserEdgeCases(unittest.TestCase):
+    """DAT-529: pin the parser against the agtype / RETURN-arity edges CI must
+    catch if it ever regresses (quotes, nesting, ORDER BY, escapes, null)."""
+
+    # --- agtype: escapes ------------------------------------------------------
+
+    def test_agtype_string_with_escaped_quote(self):
+        self.assertEqual(parse_agtype('"a\\"b"::text'), 'a"b')
+
+    def test_agtype_string_with_escaped_backslash(self):
+        self.assertEqual(parse_agtype('"a\\\\b"::text'), "a\\b")
+
+    def test_agtype_vertex_with_escaped_quote_in_properties(self):
+        v = parse_agtype('{"id": 1, "label": "V", "properties": {"q": "a\\"b,c"}}::vertex')
+        self.assertEqual(v["properties"]["q"], 'a"b,c')
+
+    # --- agtype: null ---------------------------------------------------------
+
+    def test_agtype_null_literal_is_none(self):
+        self.assertIsNone(parse_agtype("null"))
+
+    def test_agtype_cast_null_suffix_is_none(self):
+        self.assertIsNone(parse_agtype("null::text"))
+
+    # --- agtype: numeric / nesting ---------------------------------------------
+
+    def test_agtype_numeric_cast_suffix(self):
+        self.assertEqual(parse_agtype("42::numeric"), 42)
+
+    def test_agtype_path_with_comma_inside_property_string(self):
+        p = parse_agtype(
+            '[{"id": 1, "label": "V", "properties": {"t": "a,b"}}::vertex,'
+            ' {"id": 9, "label": "E", "start_id": 1, "end_id": 2}::edge]::path'
+        )
+        self.assertEqual(p[0]["properties"]["t"], "a,b")
+        self.assertEqual(len(p), 2)
+
+    # --- RETURN arity: null and quoted names -----------------------------------
+
+    def test_return_null_bare_is_positional_name(self):
+        self.assertEqual(return_columns("MATCH (n) RETURN null"), ["null"])
+
+    def test_return_null_aliased(self):
+        self.assertEqual(return_columns("MATCH (n) RETURN null AS v"), ["v"])
+
+    # --- RETURN arity: ORDER BY / SKIP / LIMIT tails ---------------------------
+
+    def test_return_columns_ignore_order_by_skip_limit_tail(self):
+        self.assertEqual(
+            return_columns("MATCH (n) RETURN n ORDER BY n SKIP 3 LIMIT 5"), ["n"]
+        )
+
+    def test_lowercase_keywords_are_parsed(self):
+        self.assertEqual(
+            return_columns("match (n) return n as x order by x limit 1"), ["x"]
+        )
+
+    def test_build_query_lowercase_order_by_rewrite(self):
+        _, q = build_query("match (n) return count(*) as cnt order by cnt desc limit 2")
+        self.assertEqual(q, "match (n) return count(*) as cnt order by (count(*)) desc limit 2")
+
+    def test_build_query_order_by_not_in_alias_map_is_untouched(self):
+        _, q = build_query("MATCH (n) RETURN n.label AS lbl ORDER BY n.label DESC LIMIT 4")
+        self.assertEqual(q, "MATCH (n) RETURN n.label AS lbl ORDER BY n.label DESC LIMIT 4")
+
 
 if __name__ == "__main__":
     unittest.main()
