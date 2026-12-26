@@ -95,7 +95,6 @@ jobs:
           ! grep -q "skipped" /tmp/age_int.log
       - name: record cell versions (pg=${{ matrix.pg }} / age=${{ matrix.age }})
         run: |
-          docker exec -i ${{ job.services.age.id }} psql -U postgres -v ON_ERROR_STOP=1 < scripts/seed_graph.sql
           python - <<'PY'
           import app
           conn = app.connect_db({"host": "127.0.0.1", "port": 5432, "database": "postgres",

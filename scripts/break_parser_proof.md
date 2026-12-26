@@ -73,7 +73,7 @@ PY
 python3 -m unittest tests.test_parsers -v 2>&1 | tail -3
 # observed 2026-12-26, all FAIL: test_single_variable, test_three_columns_with_limit,
 # test_quoted_comma_is_not_a_separator, test_return_columns_ignore_order_by_skip_limit_tail,
-# test_return_null_bare_is_positional_name
+# test_return_null_bare_yields_name_null
 
 git commit -am "DAT-529 break-proof: break RETURN arity (throwaway branch)"
 git push -u origin dat529-break-proof

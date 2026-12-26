@@ -68,7 +68,7 @@ class TestAgeIntegration(unittest.TestCase):
                 f"Apache AGE unreachable at {HOST}:{PORT} ({type(e).__name__}) — skipping"
             ) from e
         cur = cls.conn.cursor()
-        # Idempotent re-seed: drop the demo graph if a previous run left it.
+        # Idempotent re-seed: drop the dedicated test graph if a previous run left it.
         cur.execute(
             "DO $$ BEGIN PERFORM ag_catalog.drop_graph(%s, true);"
             " EXCEPTION WHEN undefined_object OR invalid_schema_name THEN NULL; END $$;",

@@ -72,6 +72,12 @@ class TestBrowserSmoke(unittest.TestCase):
             "document.querySelector('[data-testid=\"row-count\"]').textContent === '3 rows'",
             timeout=TIMEOUT_MS,
         )
+        # hint + table are written in the same synchronous render(); waiting on
+        # the hint settles both and closes the expect_response processing race
+        self.page.wait_for_function(
+            "document.querySelector('#hint').textContent.trim() === '4 nodes · 3 edges'",
+            timeout=TIMEOUT_MS,
+        )
 
     def test_canvas_has_nodes(self):
         canvas = self.page.wait_for_selector(
