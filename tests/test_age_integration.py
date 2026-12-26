@@ -34,8 +34,16 @@ PASSWORD = os.environ.get("AGEV_TEST_PGPASSWORD", "postgres")
 
 
 def _connect():
-    """Connect through the repo's db layer (app.connect_db)."""
-    return app.connect_db(
+    """Connect through the repo's db layer (app.connect_db).
+
+    DAT-525 makes connect_db enforce a read-only session
+    (SET default_transaction_read_only = on).  This module is a SEEDER: it
+    runs the demo seed script (CREATE EXTENSION / create_graph) and drops its
+    own throwaway graph, so it lifts that session default on this connection
+    only.  The guard on user SQL lives elsewhere (run_readonly_query wraps
+    every request in BEGIN READ ONLY ... ROLLBACK) and is unaffected.
+    """
+    conn = app.connect_db(
         {
             "host": HOST,
             "port": PORT,
@@ -45,6 +53,9 @@ def _connect():
             "graph": GRAPH,
         }
     )
+    with conn.cursor() as cur:
+        cur.execute("SET default_transaction_read_only = off")
+    return conn
 
 
 def _cypher(conn, query):
