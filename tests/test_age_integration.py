@@ -51,7 +51,9 @@ def _cypher(conn, query):
     """Run a Cypher statement through the AGE wrapper the app itself uses."""
     names, sql = app.build_query(query)
     cur = conn.cursor()
-    cur.execute(f"SELECT * FROM cypher('{GRAPH}', $$ {sql} $$) AS ({', '.join(f'{n} agtype' for n in names)})")
+    cur.execute(
+        f"SELECT * FROM cypher('{GRAPH}', $$ {sql} $$) AS ({', '.join(f'{n} agtype' for n in names)})"
+    )
     return cur.fetchall()
 
 
@@ -82,13 +84,17 @@ class TestAgeIntegration(unittest.TestCase):
         # the seed cannot be silently retargeted (DAT-529 r4, panel S4).
         token = "'demo'"
         expected = 2  # create_graph('demo') + cypher('demo', ...) — see seed_graph.sql
-        assert seed.count(token) == expected, (
-            f"seed_graph.sql 'demo' token count drifted: {seed.count(token)} != {expected}"
+        if seed.count(token) != expected:
+            raise ValueError(
+                f"seed_graph.sql 'demo' token count drifted: {seed.count(token)} != {expected}"
+            )
+        scoped = re.sub(
+            r"(create_graph\(|cypher\()'demo'", lambda m: m.group(1) + f"'{GRAPH}'", seed
         )
-        scoped = re.sub(r"(create_graph\(|cypher\()'demo'",
-                         lambda m: m.group(1) + f"'{GRAPH}'", seed)
-        assert scoped.count(f"'{GRAPH}'") == expected, "scoped rewrite missed a graph token"
-        assert token not in scoped, "a non-graph 'demo' literal was left behind"
+        if scoped.count(f"'{GRAPH}'") != expected:
+            raise ValueError("scoped rewrite missed a graph token")
+        if token in scoped:
+            raise ValueError("a non-graph 'demo' literal was left behind")
         cur.execute(scoped)
         cls.server_version = {}
         try:
@@ -116,8 +122,9 @@ class TestAgeIntegration(unittest.TestCase):
         rows = _cypher(self.conn, f"MATCH (n:Person) RETURN n ORDER BY n.name LIMIT {VERTEX_COUNT}")
         people = [app.parse_agtype(r[0]) for r in rows]
         self.assertEqual(len(people), 2)
-        self.assertEqual(sorted(p["properties"]["name"] for p in people),
-                         ["Ada Lovelace", "Charles Babbage"])
+        self.assertEqual(
+            sorted(p["properties"]["name"] for p in people), ["Ada Lovelace", "Charles Babbage"]
+        )
 
     def test_path_agtype_roundtrip(self):
         # A path's agtype array carries NESTED ::vertex/::edge suffixes that

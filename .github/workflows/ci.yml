@@ -48,7 +48,7 @@ jobs:
           set -eo pipefail
           python -m unittest tests.test_age_integration -v 2>&1 | tee /tmp/age_int.log
           grep -Eq "^Ran [1-9][0-9]* tests?" /tmp/age_int.log   # non-zero test count ran
-          ! grep -q "skipped" /tmp/age_int.log     # skip here = dead AGE service, fail the job
+          ! grep -Eq '\bskipped(=| |$)' /tmp/age_int.log   # skip here = dead AGE service, fail the job
       - name: html build is reproducible
         run: |
           python build_html.py
@@ -92,7 +92,7 @@ jobs:
           set -eo pipefail
           python -m unittest tests.test_age_integration -v 2>&1 | tee /tmp/age_int.log
           grep -Eq "^Ran [1-9][0-9]* tests?" /tmp/age_int.log
-          ! grep -q "skipped" /tmp/age_int.log
+          ! grep -Eq '\bskipped(=| |$)' /tmp/age_int.log
       - name: record cell versions (pg=${{ matrix.pg }} / age=${{ matrix.age }})
         run: |
           python - <<'PY'
@@ -127,6 +127,7 @@ jobs:
       - name: seed AGE service (post-checkout — services start before workspace files exist)
         run: |
           docker exec -i ${{ job.services.age.id }} psql -U postgres -v ON_ERROR_STOP=1 < scripts/seed_graph.sql
+          # PIN COUPLING (panel S3): grep -qx 4 below pins scripts/seed_graph.sql's 4 demo vertices; any seed_graph.sql edit must update this pin.
           docker exec -i ${{ job.services.age.id }} psql -U postgres -tAc \
             "LOAD 'age'; SET search_path = ag_catalog, public; SELECT * FROM cypher('demo', \$\$ MATCH (n) RETURN count(n) \$\$) AS (n agtype)" | grep -qx 4
       - uses: actions/setup-python@v7
