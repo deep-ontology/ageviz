@@ -4,6 +4,10 @@ glm-5.3-flash spends 10-15s+ thinking before a query reply, blowing the old
 15s timeout. _ai_chat asks for non-thinking mode by default and falls back to
 a plain request if a model rejects the field. These tests drive the REAL
 _ai_chat with urlopen stubbed at the I/O edge (no source-text wiring asserts).
+
+Lane-A review hardening: every test pins app.AI_THINKING explicitly so the
+suite is independent of the ambient AGEVIZ_AI_THINKING env (import-time
+binding), and the opt-out test covers ALL documented aliases, not just "on".
 """
 
 import json
@@ -58,7 +62,10 @@ class AiThinkingEnv(unittest.TestCase):
 
     def test_default_sends_thinking_disabled(self):
         calls, fake = _capture()
-        with mock.patch("urllib.request.urlopen", side_effect=fake):
+        with (
+            mock.patch.object(app, "AI_THINKING", "disabled"),
+            mock.patch("urllib.request.urlopen", side_effect=fake),
+        ):
             out = app._ai_chat([{"role": "user", "content": "hi"}])
         self.assertEqual(out, _REPLY)
         self.assertEqual(len(calls), 1)
@@ -67,18 +74,24 @@ class AiThinkingEnv(unittest.TestCase):
     def test_default_timeout_has_headroom(self):
         self.assertEqual(app.AI_TIMEOUT, 30.0)
         calls, fake = _capture()
-        with mock.patch("urllib.request.urlopen", side_effect=fake):
+        with (
+            mock.patch.object(app, "AI_THINKING", "disabled"),
+            mock.patch("urllib.request.urlopen", side_effect=fake),
+        ):
             app._ai_chat([{"role": "user", "content": "hi"}])
         self.assertEqual(calls[0]["timeout"], 30.0)
 
     def test_opt_out_omits_thinking(self):
-        calls, fake = _capture()
-        with (
-            mock.patch.object(app, "AI_THINKING", "on"),
-            mock.patch("urllib.request.urlopen", side_effect=fake),
-        ):
-            app._ai_chat([{"role": "user", "content": "hi"}])
-        self.assertNotIn("thinking", calls[0]["body"])
+        # Every documented opt-out alias must omit the field. Pinning all four
+        # catches a regression that drops "enabled"/"default"/"" from the tuple.
+        for alias in ("on", "enabled", "default", ""):
+            calls, fake = _capture()
+            with (
+                mock.patch.object(app, "AI_THINKING", alias),
+                mock.patch("urllib.request.urlopen", side_effect=fake),
+            ):
+                app._ai_chat([{"role": "user", "content": "hi"}])
+            self.assertNotIn("thinking", calls[0]["body"], f"alias={alias!r}")
 
     def test_custom_thinking_value_passthrough(self):
         calls, fake = _capture()
@@ -99,7 +112,10 @@ class AiThinkingEnv(unittest.TestCase):
                 raise urllib.error.HTTPError(req.full_url, 400, "unsupported thinking", None, None)
             return _FakeResp(_REPLY)
 
-        with mock.patch("urllib.request.urlopen", side_effect=fake):
+        with (
+            mock.patch.object(app, "AI_THINKING", "disabled"),
+            mock.patch("urllib.request.urlopen", side_effect=fake),
+        ):
             out = app._ai_chat([{"role": "user", "content": "hi"}])
         self.assertEqual(out, _REPLY)
         self.assertEqual(len(calls), 2)
