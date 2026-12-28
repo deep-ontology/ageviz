@@ -12,6 +12,9 @@ binding), and the opt-out test covers ALL documented aliases, not just "on".
 
 import json
 import os
+import pathlib
+import subprocess
+import sys
 import unittest
 import urllib.error
 from unittest import mock
@@ -132,6 +135,35 @@ class AiThinkingEnv(unittest.TestCase):
         ):
             with self.assertRaises(urllib.error.HTTPError):
                 app._ai_chat([{"role": "user", "content": "hi"}])
+
+
+class AiThinkingImportDefault(unittest.TestCase):
+    def test_import_default_is_disabled_without_env(self):
+        """Import-time default must be 'disabled' when AGEVIZ_AI_THINKING is unset.
+
+        Every other test in this module pins app.AI_THINKING with mock.patch.object,
+        so flipping the module-level default ("disabled" -> "on") would leave them all
+        green and silently restore the 15s hang for deployments that never set the
+        knob. Drive a fresh interpreter with the env var removed to pin the default.
+        """
+        repo = pathlib.Path(__file__).resolve().parents[1]
+        env = {k: v for k, v in os.environ.items() if k != "AGEVIZ_AI_THINKING"}
+        code = (
+            "import json, app; "
+            "print(json.dumps({'thinking': app.AI_THINKING, 'timeout': app.AI_TIMEOUT}))"
+        )
+        p = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=str(repo),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        self.assertEqual(p.returncode, 0, p.stderr[-2000:])
+        vals = json.loads(p.stdout.strip().splitlines()[-1])
+        self.assertEqual(vals["thinking"], "disabled")
+        self.assertEqual(vals["timeout"], 30.0)
 
 
 if __name__ == "__main__":
