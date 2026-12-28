@@ -13,6 +13,7 @@ import secrets
 import ssl
 import threading
 import time
+import urllib.error
 import urllib.request
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -333,9 +334,14 @@ def ai_available():
     return bool(cfg["key"] and cfg["model"])
 
 
-AI_TIMEOUT = 15  # seconds; the helper must never hang the UI
+AI_TIMEOUT = 30  # seconds; headroom for reasoning models (DAT-741); never hangs the UI
 AI_MAX_SCHEMA_ENTRIES = 64
 AI_MAX_ASK = 2000
+# DAT-741: reasoning models (e.g. glm-5.3-flash) spend 10-15s+ thinking before a
+# query reply and blew the old 15s timeout. Ask for non-thinking mode by default;
+# set AGEVIZ_AI_THINKING=on to let the model reason fully. A model that rejects
+# the field is retried without it (see _ai_chat).
+AI_THINKING = os.environ.get("AGEVIZ_AI_THINKING", "disabled").strip().lower()
 
 
 def _redact_ai(text):
@@ -351,13 +357,27 @@ def _redact_ai(text):
 def _ai_chat(messages, timeout=AI_TIMEOUT):
     """POST an OpenAI-compatible /chat/completions request, return the parsed body."""
     cfg = ai_cfg()
-    req = urllib.request.Request(
-        cfg["base_url"] + "/chat/completions",
-        data=json.dumps({"model": cfg["model"], "messages": messages, "temperature": 0}).encode(),
-        headers={"Content-Type": "application/json", "Authorization": "Bearer " + cfg["key"]},
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8", "replace"))
+    body = {"model": cfg["model"], "messages": messages, "temperature": 0}
+    # DAT-741: skip the reasoning phase for this structured query-translation task.
+    if AI_THINKING not in ("", "on", "enabled", "default"):
+        body["thinking"] = {"type": AI_THINKING}
+
+    def _post(payload):
+        req = urllib.request.Request(
+            cfg["base_url"] + "/chat/completions",
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json", "Authorization": "Bearer " + cfg["key"]},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", "replace"))
+
+    try:
+        return _post(body)
+    except urllib.error.HTTPError as exc:
+        # A model that does not accept the thinking field (400) still works without it.
+        if exc.code == 400 and "thinking" in body:
+            return _post({k: v for k, v in body.items() if k != "thinking"})
+        raise
 
 
 def _strip_query_reply(content):

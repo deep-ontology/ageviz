@@ -1,0 +1,122 @@
+"""DAT-741: the AI query helper must not stall on a reasoning model.
+
+glm-5.3-flash spends 10-15s+ thinking before a query reply, blowing the old
+15s timeout. _ai_chat asks for non-thinking mode by default and falls back to
+a plain request if a model rejects the field. These tests drive the REAL
+_ai_chat with urlopen stubbed at the I/O edge (no source-text wiring asserts).
+"""
+
+import json
+import os
+import unittest
+import urllib.error
+from unittest import mock
+
+import app
+
+
+class _FakeResp:
+    def __init__(self, payload):
+        self._data = json.dumps(payload).encode()
+
+    def read(self):
+        return self._data
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+_REPLY = {"choices": [{"message": {"content": "MATCH (n) RETURN n"}}]}
+
+
+def _capture():
+    """Return (calls_list, fake_urlopen) recording each request body + timeout."""
+    calls = []
+
+    def fake(req, timeout=None):
+        calls.append({"body": json.loads(req.data.decode()), "timeout": timeout})
+        return _FakeResp(_REPLY)
+
+    return calls, fake
+
+
+class AiThinkingEnv(unittest.TestCase):
+    def setUp(self):
+        env = mock.patch.dict(
+            os.environ,
+            {
+                "AGEVIZ_AI_KEY": "test-key",
+                "AGEVIZ_AI_MODEL": "test-model",
+                "AGEVIZ_AI_BASE_URL": "http://localhost:9/v1",
+            },
+        )
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_default_sends_thinking_disabled(self):
+        calls, fake = _capture()
+        with mock.patch("urllib.request.urlopen", side_effect=fake):
+            out = app._ai_chat([{"role": "user", "content": "hi"}])
+        self.assertEqual(out, _REPLY)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["body"].get("thinking"), {"type": "disabled"})
+
+    def test_default_timeout_has_headroom(self):
+        self.assertEqual(app.AI_TIMEOUT, 30.0)
+        calls, fake = _capture()
+        with mock.patch("urllib.request.urlopen", side_effect=fake):
+            app._ai_chat([{"role": "user", "content": "hi"}])
+        self.assertEqual(calls[0]["timeout"], 30.0)
+
+    def test_opt_out_omits_thinking(self):
+        calls, fake = _capture()
+        with (
+            mock.patch.object(app, "AI_THINKING", "on"),
+            mock.patch("urllib.request.urlopen", side_effect=fake),
+        ):
+            app._ai_chat([{"role": "user", "content": "hi"}])
+        self.assertNotIn("thinking", calls[0]["body"])
+
+    def test_custom_thinking_value_passthrough(self):
+        calls, fake = _capture()
+        with (
+            mock.patch.object(app, "AI_THINKING", "low"),
+            mock.patch("urllib.request.urlopen", side_effect=fake),
+        ):
+            app._ai_chat([{"role": "user", "content": "hi"}])
+        self.assertEqual(calls[0]["body"].get("thinking"), {"type": "low"})
+
+    def test_400_fallback_retries_without_thinking(self):
+        calls = []
+
+        def fake(req, timeout=None):
+            body = json.loads(req.data.decode())
+            calls.append(body)
+            if "thinking" in body:
+                raise urllib.error.HTTPError(req.full_url, 400, "unsupported thinking", None, None)
+            return _FakeResp(_REPLY)
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake):
+            out = app._ai_chat([{"role": "user", "content": "hi"}])
+        self.assertEqual(out, _REPLY)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("thinking", calls[0])
+        self.assertNotIn("thinking", calls[1])
+
+    def test_400_without_thinking_propagates(self):
+        def fake(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 400, "bad request", None, None)
+
+        with (
+            mock.patch.object(app, "AI_THINKING", "on"),
+            mock.patch("urllib.request.urlopen", side_effect=fake),
+        ):
+            with self.assertRaises(urllib.error.HTTPError):
+                app._ai_chat([{"role": "user", "content": "hi"}])
+
+
+if __name__ == "__main__":
+    unittest.main()

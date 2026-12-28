@@ -257,7 +257,7 @@ class TestAiChatWireFormat(unittest.TestCase):
             with mock.patch.object(app.urllib.request, "urlopen", side_effect=fake_urlopen):
                 body = app._ai_chat([{"role": "user", "content": "hi"}])
         self.assertEqual(captured["url"], "http://llm.local/v1/chat/completions")
-        self.assertEqual(captured["timeout"], 15)
+        self.assertEqual(captured["timeout"], 30)  # DAT-741: headroom for reasoning models
         self.assertEqual(captured["payload"]["model"], "test-model")
         self.assertEqual(captured["headers"]["authorization"], "Bearer sk-secret-test-key")
         self.assertIn("MATCH (n) RETURN n", body["choices"][0]["message"]["content"])
