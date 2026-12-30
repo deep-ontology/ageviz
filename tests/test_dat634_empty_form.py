@@ -28,6 +28,9 @@ PERSONAL_NEEDLES = [
     "hermes_memory",
 ]
 AUDIT_EXCLUDED = {Path(__file__).resolve()}  # the needles live here by design
+# DAT-745 r2: .env.local is the gitignored local deployment env (Ibrahim's
+# own host/user paths live there by design; never committed).
+AUDIT_EXCLUDED.add(ROOT / ".env.local")
 SCAN_SKIP_DIRS = {".git", ".venv", "__pycache__", ".pytest_cache", ".ruff_cache", "node_modules"}
 
 

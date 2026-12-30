@@ -668,6 +668,10 @@
   }
   $("btn-ai").onclick = function(){ openAiDialog(""); };
   $("ai-go").onclick = aiAsk;
+  // DAT-745: Enter submits the AI ask (Shift+Enter = newline)
+  $("ai-ask").addEventListener("keydown", function(e){
+    if(e.key === "Enter" && !e.shiftKey){ e.preventDefault(); aiAsk(); }
+  });
   $("ai-close").onclick = closeAiDialog;
   $("ai-dialog").onclick = function(ev){ if(ev.target === this){ closeAiDialog(); } };
   $("ai-insert").onclick = function(){
