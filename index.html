@@ -715,8 +715,17 @@ function rO(g,t,A,e){if("a"===A&&!e)throw new TypeError("Private accessor was de
       })
       .catch(function(e){ $("ai-result").textContent = e.message; });
   }
+  // DAT-745: Enter in the ask box submits through the SAME path as the Ask
+  // button; Shift+Enter still inserts a newline, and an IME composition
+  // (isComposing) is never submitted mid-composition.
+  function aiAskKeydown(e){
+    if(e.key !== "Enter" || e.shiftKey === true || e.isComposing === true){ return; }
+    e.preventDefault();
+    aiAsk();
+  }
   $("btn-ai").onclick = function(){ openAiDialog(""); };
   $("ai-go").onclick = aiAsk;
+  $("ai-ask").addEventListener("keydown", aiAskKeydown);
   $("ai-close").onclick = closeAiDialog;
   $("ai-dialog").onclick = function(ev){ if(ev.target === this){ closeAiDialog(); } };
   $("ai-insert").onclick = function(){
