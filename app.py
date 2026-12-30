@@ -17,11 +17,12 @@ import urllib.error
 import urllib.request
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import psycopg2
 
 import caps
+import ontology
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SESSIONS = {}
@@ -343,6 +344,15 @@ AI_MAX_ASK = 2000
 # the field is retried without it (see _ai_chat).
 AI_THINKING = os.environ.get("AGEVIZ_AI_THINKING", "disabled").strip().lower()
 
+# DAT-746: schema ontology derived from the live PostgreSQL/AGE catalog (see
+# ontology.py).  The ontology is rebuilt on demand and cached for
+# AGEVIZ_ONTOLOGY_TTL seconds (default 300, 0 = rebuild every request);
+# /api/ai/ontology?refresh=1 forces a rebuild.  It is keyed by
+# (host, database, graph) so two connections never share a schema view.
+ONTOLOGY_TTL = max(0, int(os.environ.get("AGEVIZ_ONTOLOGY_TTL", "300") or 0))
+ONTOLOGY_CACHE = {}  # (host, database, graph) -> {"ontology": dict, "built_at": epoch}
+ONTOLOGY_LOCK = threading.Lock()
+
 
 def _redact_ai(text):
     """Strip the key / base URL / model out of any error message."""
@@ -385,7 +395,7 @@ def _strip_query_reply(content):
     return re.sub(r"```[a-zA-Z]*", "", str(content or "")).strip()
 
 
-def _ai_prompt(ask, schema_lines, sql_mode, graph):
+def _ai_prompt(ask, schema_lines, sql_mode, graph, ontology_lines=None):
     lang = "SQL" if sql_mode else "Cypher"
     ctx = "\n".join(schema_lines) if schema_lines else "(schema unknown — write generic queries)"
     extra = ""
@@ -395,13 +405,17 @@ def _ai_prompt(ask, schema_lines, sql_mode, graph):
             f"queries as SELECT * FROM cypher('{graph or 'graph'}', $$ <Cypher> $$) "
             "AS (a agtype, e agtype, b agtype); you may need SET search_path = ag_catalog, public;"
         )
+    onto = ""
+    if ontology_lines:
+        onto = "\n" + "\n".join(ontology_lines) + "\n"
     return (
         "You are an Apache AGE graph query assistant inside a read-only graph viewer.\n"
         f"The user is querying the graph '{graph or '?'}'.\n"
         "Schema facts (labels, edge types, element counts — the ONLY data you may see):\n"
         + ctx
         + "\n"
-        f"Write ONE {lang} query that answers the request. Read-only queries only "
+        + onto
+        + f"Write ONE {lang} query that answers the request. Read-only queries only "
         "(no CREATE/MERGE/SET/DELETE/DROP/INSERT/UPDATE).\n"
         "Reply with ONLY the query — no prose, no markdown fences, no explanation." + extra
     )
@@ -1537,6 +1551,13 @@ class Handler(BaseHTTPRequestHandler):
             )
         if path == "/api/connections":
             return self._connections_list()
+        if path == "/api/ai/ontology":
+            qs = parse_qs(urlparse(self.path).query)
+            graph = (qs.get("graph") or [""])[0].strip()
+            if not graph:
+                _, sess, _ = self._session(create=False)
+                graph = ((sess.cfg.get("graph") if sess and sess.cfg else "") or "").strip()
+            return self._ai_ontology_endpoint(graph, refresh="1" in (qs.get("refresh") or []))
         if path == "/api/health":
             return self._send(200, {"ok": True, "sessions": len(SESSIONS)})
         if path == "/version":
@@ -2033,6 +2054,92 @@ class Handler(BaseHTTPRequestHandler):
             return []
         return res or []
 
+    def _ai_ontology(self, graph, refresh=False):
+        """DAT-746: derived schema ontology for the live connection.
+
+        Returns {"ontology": dict, "cached": bool, "age_s": float, "stale": bool}
+        or None when there is no connection / usable graph.  The cached build
+        is reused only while its catalog fingerprint still matches, so a DDL
+        change (new/dropped column, new label) rebuilds before the next AI
+        answer instead of serving the old schema.  If a rebuild fails after a
+        change, the last build is returned flagged stale=True — never silently
+        presented as fresh.
+        """
+        _, sess, _ = self._session(create=False)
+        if not sess or not sess.cfg:
+            return None
+        if not graph or not IDENT.match(graph):
+            return None
+        key = (str(sess.cfg.get("host")), str(sess.cfg.get("database")), graph)
+        now = time.time()
+        with ONTOLOGY_LOCK:
+            entry = ONTOLOGY_CACHE.get(key)
+
+        def fetch_for(conn):
+            return lambda sql, params=None: self._fetch_all(conn, sql, params)
+
+        if entry is not None and not refresh and now - entry["built_at"] < ONTOLOGY_TTL:
+            try:
+                with sess.lock:
+                    fp = _retry_operational(
+                        sess, lambda conn: ontology.fingerprint(fetch_for(conn))
+                    )
+            except Exception:
+                fp = None
+            if fp is not None and fp == entry["fingerprint"]:
+                return {
+                    "ontology": entry["ontology"],
+                    "cached": True,
+                    "age_s": round(now - entry["built_at"], 1),
+                    "stale": False,
+                }
+
+        def build_both(conn):
+            f = fetch_for(conn)
+            return ontology.build(f, graph), ontology.fingerprint(f)
+
+        try:
+            with sess.lock:
+                ont, fp = _retry_operational(sess, build_both)
+        except Exception:
+            if entry is not None:
+                return {
+                    "ontology": entry["ontology"],
+                    "cached": True,
+                    "age_s": round(now - entry["built_at"], 1),
+                    "stale": True,
+                }
+            return None
+        if not ont:
+            return None
+        with ONTOLOGY_LOCK:
+            ONTOLOGY_CACHE[key] = {"ontology": ont, "fingerprint": fp, "built_at": now}
+            while len(ONTOLOGY_CACHE) > 32:  # keep the cache bounded
+                oldest = min(ONTOLOGY_CACHE, key=lambda k: ONTOLOGY_CACHE[k]["built_at"])
+                if oldest == key:
+                    break
+                ONTOLOGY_CACHE.pop(oldest, None)
+        return {"ontology": ont, "cached": False, "age_s": 0.0, "stale": False}
+
+    def _ai_ontology_endpoint(self, graph, refresh=False):
+        """GET /api/ai/ontology — the derived ontology plus its freshness."""
+        onto = self._ai_ontology(graph, refresh=refresh)
+        if onto is None:
+            return self._send(
+                400,
+                {"error": "no schema ontology available — connect to a database and name a graph"},
+            )
+        return self._send(
+            200,
+            {
+                "ok": True,
+                "ontology": onto["ontology"],
+                "cached": onto["cached"],
+                "age_s": onto["age_s"],
+                "stale": onto["stale"],
+            },
+        )
+
     def _ai_query(self, body):
         """DAT-635: turn a plain-language ask into a Cypher/SQL suggestion.
 
@@ -2062,10 +2169,15 @@ class Handler(BaseHTTPRequestHandler):
         for name, kind, cnt in self._ai_schema(graph)[:AI_MAX_SCHEMA_ENTRIES]:
             what = "edges" if kind == "e" else "nodes"
             schema_lines.append(f"- {name}: {cnt if cnt is not None else '?'} {what}")
+        onto = self._ai_ontology(graph)
+        ontology_lines = ontology.render(onto["ontology"]) if onto else []
         try:
             data = _ai_chat(
                 [
-                    {"role": "system", "content": _ai_prompt(ask, schema_lines, sql_mode, graph)},
+                    {
+                        "role": "system",
+                        "content": _ai_prompt(ask, schema_lines, sql_mode, graph, ontology_lines),
+                    },
                     {"role": "user", "content": ask},
                 ]
             )

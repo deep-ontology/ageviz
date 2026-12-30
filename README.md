@@ -116,6 +116,7 @@ actually draw `MATCH ... RETURN a, e, b` — AGEViz is the only one here that do
 | `AGEV_SESSION_TTL` | login session lifetime in seconds (default `28800` = 8 h) |
 | `AGEV_VAULT_FILE` | path to the saved-connections vault file (see below); when unset (or `AGEV_VAULT_KEY` unusable) the Saved servers feature is disabled and the UI hides its sidebar |
 | `AGEV_VAULT_KEY` | Fernet key encrypting the vault contents — a 32-byte urlsafe-base64 string (see below) |
+| `AGEVIZ_ONTOLOGY_TTL` | seconds the schema ontology (derived from the live catalog for the AI query helper) is reused before a rebuild — default `300`, `0` = rebuild every request; see [docs/ontology.md](docs/ontology.md) |
 
 ### Login & sessions (DAT-622)
 
