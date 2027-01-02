@@ -438,10 +438,15 @@ def parse_agtype(value):
 
 def split_top_level(text, sep=","):
     parts, depth, quote, buf = [], 0, None, []
+    escaped = False  # previous char inside a string was a backslash (DAT-719)
     for ch in text:
         if quote:
             buf.append(ch)
-            if ch == quote:
+            if escaped:
+                escaped = False  # escaped char (incl. \\ and \") is literal
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
                 quote = None
             continue
         if ch in "'\"`":

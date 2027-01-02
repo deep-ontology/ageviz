@@ -131,6 +131,27 @@ class TestSplitTopLevel(unittest.TestCase):
     def test_backtick_quoted_comma_is_not_a_separator(self):
         self.assertEqual(split_top_level("`x,y` AS s, n"), ["`x,y` AS s", "n"])
 
+    # --- DAT-719: backslash escapes inside quoted strings --------------------
+
+    def test_escaped_quote_in_double_quoted_property(self):
+        # DAT-719: an escaped quote must not end the string, so the comma
+        # inside it is not a separator (pre-existing main bug, 2 items -> 1).
+        self.assertEqual(
+            split_top_level(r'MATCH (n {p:"a\",b"}) RETURN n'),
+            [r'MATCH (n {p:"a\",b"}) RETURN n'],
+        )
+
+    def test_escaped_quote_in_return_string(self):
+        self.assertEqual(split_top_level(r'RETURN "a\",b"'), [r'RETURN "a\",b"'])
+
+    def test_escaped_backslash_before_quote_still_closes_string(self):
+        # "\\" is an escaped backslash; the following quote DOES close the
+        # string, so the top-level comma after it separates.
+        self.assertEqual(split_top_level(r'"end\\", n'), [r'"end\\"', "n"])
+
+    def test_escaped_single_quote(self):
+        self.assertEqual(split_top_level(r"'it\'s', n"), [r"'it\'s'", "n"])
+
 
 class TestParserEdgeCases(unittest.TestCase):
     """DAT-529: pin the parser against the agtype / RETURN-arity edges CI must
